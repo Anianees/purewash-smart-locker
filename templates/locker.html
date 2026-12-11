@@ -221,6 +221,9 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
 .pay-btn.upi,.pay-btn.wa{display:block;text-align:center;text-decoration:none;box-sizing:border-box}.pay-btn.wa{background:#25d366;color:#03240f}
 .upi-step{display:flex;gap:12px;margin-top:16px;text-align:left}.upi-step .n{flex:none;width:28px;height:28px;border-radius:50%;background:rgba(34,211,180,.18);color:#22d3b4;display:grid;place-items:center;font-weight:800}.upi-step>div{flex:1}
 .upi-qr{margin-top:10px;font-size:13px;opacity:.9}.upi-qr summary{cursor:pointer;color:#7ef2dc}.upi-qr svg{display:block;width:200px;height:auto;margin:10px auto;border-radius:10px}.upi-wait{opacity:.7;text-align:center;margin-top:10px}
+.upi-apps{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.upi-app{display:block;text-align:center;padding:13px 6px;border-radius:12px;background:#22d3b4;color:#04202a;font-weight:800;text-decoration:none;font-size:.95rem}
+.upi-other{display:block;text-align:center;margin-top:8px;color:#7ef2dc;font-size:.85rem}.upi-row{display:flex;gap:8px;justify-content:center;margin:8px 0}
+.mini{padding:8px 12px;border-radius:10px;border:1px solid rgba(126,242,220,.4);background:transparent;color:#7ef2dc;font:inherit;font-size:.82rem;text-decoration:none;cursor:pointer}
 </style>
 </head>
 <body><svg aria-hidden="true" height="0" style="position:absolute" width="0"><defs>
@@ -405,15 +408,29 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
   box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div><div class="upi-wait">Loading payment…</div>`;
   try{const u=await (await fetch(`/api/pay/upi?order_id=${d.order_id}`)).json();if(!u.ok)throw 0;
     box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div>
-      <div class="upi-step"><span class="n">1</span><div><b>Pay with any UPI app</b>
-        <a class="pay-btn upi" href="${u.upi_link}">Pay ₹${u.amount} with UPI</a>
-        <details class="upi-qr"><summary>Paying from another phone? Show QR</summary>${u.qr_svg}<div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ₹${u.amount} · note "order ${u.order_id}"</div></details></div></div>
+      <div class="upi-step"><span class="n">1</span><div><b>Pay with your UPI app</b>
+        ${upiApps(u)}
+        <details class="upi-qr"${isMobile()?"":" open"}><summary>Other ways: QR code or UPI ID</summary>${u.qr_svg}
+          <div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ₹${u.amount} · note "order ${u.order_id}"</div>
+          <div class="upi-row"><button type="button" class="mini" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID</button>
+          <a class="mini" href="/api/pay/upi-qr.png?order_id=${u.order_id}" download="purewash-pay-${u.order_id}.png">Save QR image</a></div>
+          <div class="pay-note">Saved the QR? Open GPay / PhonePe → Scan → pick it from your gallery.</div></details></div></div>
       <div class="upi-step"><span class="n">2</span><div><b>Send us the payment screenshot</b>
         <a class="pay-btn wa" href="${u.share_link}" target="_blank" rel="noopener" onclick="waitPaid()">Share screenshot on WhatsApp</a>
         <div class="pay-note">We check it and this page unlocks automatically, usually within a few minutes.</div></div></div>
       <div id="upiStatus">${d.claimed?'<div class="msg ok">⏳ Got your payment details. We\'re confirming it now…</div>':""}</div><div id="payErr"></div>`;
     if(d.claimed)waitPaid()}
   catch(x){box.innerHTML+=`<div class="msg err">Couldn't load the payment details. Please try again or message our team.</div>`}}
+
+function isMobile(){return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)}
+function upiApps(u){const q=u.upi_link.split("?")[1];const android=/Android/i.test(navigator.userAgent),ios=/iPhone|iPad|iPod/i.test(navigator.userAgent);
+  if(!android&&!ios)return '<div class="pay-note">On a computer? Scan the QR below with your phone.</div>';
+  const apps=[["Google Pay","com.google.android.apps.nbu.paisa.user","tez://upi/pay?"],["PhonePe","com.phonepe.app","phonepe://pay?"],
+              ["Paytm","net.one97.paytm","paytmmp://pay?"],["BHIM","in.org.npci.upiapp","bhim://upi/pay?"]];
+  const link=a=>android?`intent://pay?${q}#Intent;scheme=upi;package=${a[1]};end`:a[2]+q;
+  return `<div class="upi-apps">${apps.map(a=>`<a class="upi-app" href="${link(a)}">${a[0]}</a>`).join("")}</div>
+    <a class="upi-other" href="${u.upi_link}">Any other UPI app</a>`}
+async function copyUpi(id,b){try{await navigator.clipboard.writeText(id);b.textContent="Copied ✓"}catch(e){prompt("Copy this UPI ID:",id)}}
 let payPoll=null;
 function waitPaid(once){clearInterval(payPoll);let n=0;const check=async()=>{n++;try{const s=await (await fetch(`/api/pay/status?order_id=${state.order.order_id}`)).json();if(s.paid){clearInterval(payPoll);paidNow()}}catch(x){}if(once||n>200)clearInterval(payPoll)};check();if(!once)payPoll=setInterval(check,3000)}
 function paidNow(){clearInterval(payPoll);state.order.paid=true;state.order.pay_due=false;showBill(state.order);
