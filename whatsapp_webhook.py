@@ -120,6 +120,10 @@ def receive():
                     inter = msg.get("interactive", {})
                     reply = inter.get("button_reply") or inter.get("list_reply") or {}
                     body = reply.get("title", "[interactive]")
+                elif kind in ("image", "document"):
+                    # e.g. a UPI payment screenshot: pass the media id on so the app can show it to staff
+                    media = msg.get(kind, {})
+                    body = f"[{kind}:{media.get('id', '')}] {media.get('caption', '')}".strip()
                 else:
                     body = f"[{kind}]"
                 log.info("WA message from %s: %s", sender, body)
