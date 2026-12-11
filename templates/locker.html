@@ -274,7 +274,16 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
     <section class="card" id="card" aria-label="Use the locker">
       <div class="card-top"><h2>Use the locker</h2></div>
 <div class="stepbar"><span class="stepdot active" id="dot1"></span><span class="stepdot" id="dot2"></span><span class="stepdot" id="dot3"></span></div>
-<div class="view active" id="step-details">
+<div class="view{% if login_mode != 'otp' %} active{% endif %}" id="step-wa"><div class="verify">
+<div class="wa-badge"><svg><use href="#i-wa"></use></svg></div>
+<h3>One tap to start</h3>
+<p>Tap the button and press <b>Send</b> in WhatsApp. That's all. We'll know it's you, so there's no form and no code to type.</p>
+<a class="wa-btn" id="waGo" href="#" target="_blank" rel="noopener" onclick="return waClicked()"><svg><use href="#i-wa"></use></svg><span id="waGoLabel">Continue with WhatsApp</span></a>
+<div class="v-wait hidden" id="waWait"><span class="dotspin"></span><span>Waiting for your message. Come back here after sending.</span></div>
+<div id="waErr"></div>
+<div class="v-code">Order updates come to this WhatsApp number.</div>
+</div></div>
+<div class="view{% if login_mode == 'otp' %} active{% endif %}" id="step-details">
 <div class="welcome hidden" id="welcome">Welcome back, <b id="wName"></b>. <button type="button" onclick="forgetMe()">Not you?</button></div>
 <div class="field" id="f-name"><label for="name">Your Name</label><div class="input"><svg><use href="#i-user"></use></svg><input autocomplete="name" id="name" placeholder="Full name" type="text"/></div><div class="err">Please enter your name.</div></div>
 <div class="field" id="f-phone"><label for="phone">Phone Number (WhatsApp)</label><div class="input"><svg style="color:#25d366"><use href="#i-wa"></use></svg><span class="prefix">+91</span><input autocomplete="tel-national" id="phone" inputmode="numeric" maxlength="10" placeholder="10-digit mobile number" type="tel"/></div><div class="err">Enter a valid 10-digit mobile number.</div></div>
@@ -291,9 +300,10 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
 <div class="otp-links"><button type="button" id="resendBtn" onclick="resendOtp()" disabled>Resend code in 30s</button><button type="button" onclick="showStep('step-details')">Change number</button></div>
 </div></div>
 <div class="view" id="step-choice">
+<div class="welcome hidden" id="who">Hi <b id="whoName"></b> · <span id="whoPhone"></span> <button type="button" onclick="forgetMe()">Not you?</button></div>
 <div class="choice-title">What would you like to do?</div>
 <div class="choice"><button class="choice-btn" id="btn-dropoff" onclick="chooseAction('DROPOFF')"><svg><use href="#i-shirt"></use></svg>Drop Off</button><button class="choice-btn" id="btn-pickup" onclick="chooseAction('PICKUP')"><svg><use href="#i-lock"></use></svg>Pick Up</button></div>
-<button class="back" onclick="showStep('step-details')">← Back</button>
+<button class="back" id="choiceBack" onclick="showStep('step-details')">← Back</button>
 </div>
 <div class="view" id="step-service">
 <div class="choice-title">Choose a service</div>
@@ -321,8 +331,13 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
     <section>
       <h3>How it works</h3>
       <ol class="how">
+{% if login_mode == 'wa' %}
+        <li><div><b>Scan the QR on the locker</b><span>Press Send in WhatsApp and tap the link we reply with. No forms, no codes.</span></div></li>
+        <li><div><b>Pick a service and a free compartment</b><span>The door opens straight away.</span></div></li>
+{% else %}
         <li><div><b>Enter your name and WhatsApp number</b><span>Updates about your order come to this number.</span></div></li>
-        <li><div><b>Pick a service and a free compartment</b><span>Confirm on WhatsApp and the door opens.</span></div></li>
+        <li><div><b>Pick a service and a free compartment</b><span>Confirm with the code we send and the door opens.</span></div></li>
+{% endif %}
         <li><div><b>Drop your clothes and close the door</b><span>We collect, wash and message you when it's ready.</span></div></li>
       </ol>
     </section>
@@ -349,10 +364,28 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
   <footer>Purewash Laundry Services, Mukkam. We clean it like it's our own.</footer>
 </div>
 <script>
-const LOCKER_ID="{{ locker_id }}";
+const LOCKER_ID="{{ locker_id }}";const LOGIN_MODE="{{ login_mode }}";
 let state={name:"",phone:"",action:"",compartment:null,service:null};let PRICE=null;
-const stepIds=["step-details","step-otp","step-choice","step-service","step-grid","step-verify","step-done"];let pollTimer=null;
-function showStep(id){stepIds.forEach(s=>document.getElementById(s).classList.remove("active"));document.getElementById(id).classList.add("active");const i=stepIds.indexOf(id);[1,2,3].forEach(n=>{const d=document.getElementById("dot"+n);d.className="stepdot "+(i>=n-1?"active":"")})}
+const stepIds=["step-wa","step-details","step-otp","step-choice","step-service","step-grid","step-verify","step-done"];let pollTimer=null;
+const DOT={"step-wa":1,"step-details":1,"step-otp":1,"step-choice":2,"step-service":2,"step-grid":2,"step-verify":3,"step-done":3};
+function showStep(id){stepIds.forEach(s=>document.getElementById(s).classList.remove("active"));document.getElementById(id).classList.add("active");const k=DOT[id]||1;[1,2,3].forEach(n=>{document.getElementById("dot"+n).className="stepdot "+(k>=n?"active":"")})}
+function loginStep(){return LOGIN_MODE==="otp"?"step-details":"step-wa"}
+function signedIn(phone,name){state.phone=phone;state.name=name||"Customer";state.verifiedPhone=phone;
+  document.getElementById("whoName").textContent=state.name;document.getElementById("whoPhone").textContent="+91 "+phone;
+  document.getElementById("who").classList.remove("hidden");document.getElementById("choiceBack").classList.add("hidden");showStep("step-choice")}
+/* ---- Continue with WhatsApp ---- */
+let wa={token:null,timer:null,until:0};
+async function waPrepare(){const b=document.getElementById("waGo");b.removeAttribute("href");document.getElementById("waGoLabel").textContent="Getting ready…";
+  try{const d=await (await fetch("/api/wa-login/start",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({locker_id:LOCKER_ID})})).json();
+    wa.token=d.token;wa.until=Date.now()+(d.expires_in||600)*1000-15000;b.href=d.wa_link;document.getElementById("waGoLabel").textContent="Continue with WhatsApp"}
+  catch(e){document.getElementById("waGoLabel").textContent="Tap to try again";b.href="#"}}
+function waClicked(){if(!wa.token||Date.now()>wa.until){waPrepare();return false}
+  document.getElementById("waWait").classList.remove("hidden");document.getElementById("waErr").innerHTML="";
+  clearInterval(wa.timer);wa.timer=setInterval(waCheck,2000);return true}
+async function waCheck(){if(!wa.token)return;try{const s=await (await fetch(`/api/wa-login/status?token=${encodeURIComponent(wa.token)}`)).json();
+  if(s.state==="done"){clearInterval(wa.timer);wa.token=null;document.getElementById("waWait").classList.add("hidden");signedIn(s.phone,s.name)}
+  else if(s.state==="expired"){clearInterval(wa.timer);document.getElementById("waWait").classList.add("hidden");document.getElementById("waErr").innerHTML='<div class="msg err">That took too long. Tap the button again.</div>';waPrepare()}}catch(e){}}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&wa.token&&wa.timer)waCheck()});
 const nameEl=document.getElementById("name"),phoneEl=document.getElementById("phone"),fName=document.getElementById("f-name"),fPhone=document.getElementById("f-phone");
 phoneEl.addEventListener("input",()=>phoneEl.value=phoneEl.value.replace(/\D/g,"").slice(0,10));nameEl.addEventListener("input",()=>fName.classList.remove("invalid"));phoneEl.addEventListener("input",()=>fPhone.classList.remove("invalid"));
 async function goToChoice(){const name=nameEl.value.trim(),phone=phoneEl.value.trim();let ok=true;if(!name){fName.classList.add("invalid");ok=false}if(!/^\d{10}$/.test(phone)){fPhone.classList.add("invalid");ok=false}if(!ok)return;state.name=name;state.phone=phone;
@@ -370,8 +403,22 @@ function openOtp(wait,msg){document.getElementById("otpPhone").textContent="+91 
 function startResend(sec){const b=document.getElementById("resendBtn");clearInterval(resendTimer);let t=sec;b.disabled=true;b.textContent=`Resend code in ${t}s`;resendTimer=setInterval(()=>{t--;if(t<=0){clearInterval(resendTimer);b.disabled=false;b.textContent="Resend code"}else b.textContent=`Resend code in ${t}s`},1000)}
 async function resendOtp(){const r=await fetch("/api/otp/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:state.phone})});const d=await r.json();if(d.ok){document.getElementById("otpErr").innerHTML="";startResend(d.resend_after||30)}else if(d.fallback){showStep("step-choice")}else{document.getElementById("otpErr").innerHTML=`<div class="msg err">${d.error}</div>`;if(d.wait)startResend(d.wait)}}
 async function verifyOtp(){const code=document.getElementById("otpInput").value.replace(/\D/g,"");const err=document.getElementById("otpErr");if(code.length!==6){err.innerHTML='<div class="msg err">Enter the 6-digit code.</div>';return}const b=document.getElementById("otpBtn");b.disabled=true;try{const r=await fetch("/api/otp/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:state.phone,code,name:state.name})});const d=await r.json();if(d.ok){state.verifiedPhone=state.phone;err.innerHTML="";showStep("step-choice")}else{err.innerHTML=`<div class="msg err">${d.error}</div>`}}catch(e){err.innerHTML='<div class="msg err">Could not check the code. Please try again.</div>'}finally{b.disabled=false}}
-async function forgetMe(){await fetch("/api/forget-me",{method:"POST"});state.verifiedPhone=null;nameEl.value="";phoneEl.value="";document.getElementById("welcome").classList.add("hidden");nameEl.focus()}
-(async function rememberMe(){try{const d=await (await fetch("/api/me")).json();if(d.known){state.verifiedPhone=d.phone;phoneEl.value=d.phone;if(d.name)nameEl.value=d.name;document.getElementById("wName").textContent=d.name||("+91 "+d.phone);document.getElementById("welcome").classList.remove("hidden");document.getElementById("secureNote").textContent="This phone is verified, no code needed"}}catch(e){}})();
+async function forgetMe(){await fetch("/api/forget-me",{method:"POST"});state.verifiedPhone=null;state.phone="";state.name="";nameEl.value="";phoneEl.value="";
+  document.getElementById("welcome").classList.add("hidden");document.getElementById("who").classList.add("hidden");document.getElementById("choiceBack").classList.remove("hidden");
+  showStep(loginStep());if(LOGIN_MODE==="otp")nameEl.focus();else waPrepare()}
+(async function start(){
+  /* 1. Opened from the link we sent on WhatsApp */
+  const k=new URLSearchParams(location.search).get("k");
+  if(k){history.replaceState(null,"",location.pathname);
+    try{const d=await (await fetch("/api/magic",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({k})})).json();
+      if(d.ok){signedIn(d.phone,d.name);return}
+      showStep(loginStep());if(LOGIN_MODE!=="otp"){document.getElementById("waErr").innerHTML=`<div class="msg err">${d.error}</div>`;waPrepare()}return}catch(e){}}
+  /* 2. This phone was verified before (remembered for 90 days) */
+  try{const d=await (await fetch("/api/me")).json();if(d.known){
+      if(LOGIN_MODE!=="otp"){signedIn(d.phone,d.name);return}
+      state.verifiedPhone=d.phone;phoneEl.value=d.phone;if(d.name)nameEl.value=d.name;document.getElementById("wName").textContent=d.name||("+91 "+d.phone);document.getElementById("welcome").classList.remove("hidden");document.getElementById("secureNote").textContent="This phone is verified, no code needed"}}catch(e){}
+  /* 3. New visitor */
+  showStep(loginStep());if(LOGIN_MODE!=="otp")waPrepare()})();
 phoneEl.addEventListener("input",()=>{document.getElementById("secureNote").textContent=(state.verifiedPhone&&phoneEl.value===state.verifiedPhone)?"This phone is verified, no code needed":"We'll send a one-time code to this WhatsApp number"});
 document.getElementById("otpInput").addEventListener("input",e=>{e.target.value=e.target.value.replace(/\D/g,"").slice(0,6);if(e.target.value.length===6)verifyOtp()});
 async function chooseAction(action){state.action=action;document.getElementById("btn-dropoff").classList.toggle("active",action==="DROPOFF");document.getElementById("btn-pickup").classList.toggle("active",action==="PICKUP");
