@@ -18,9 +18,9 @@ Hardware: ESP32 polls /api/check-unlock?device=locker1, opens the compartment
 the flag names, then reports /api/door-latched.
 """
 
-import sqlite3, time, os, threading, re, secrets, urllib.parse, hmac
+import sqlite3, time, os, threading, re, secrets, urllib.parse, hmac, json
 from functools import wraps
-from flask import (Flask, request, jsonify, render_template,
+from flask import (Flask, request, jsonify, render_template, render_template_string,
                    redirect, session, g, url_for)
 import requests
 from itsdangerous import URLSafeTimedSerializer, BadSignature
@@ -71,6 +71,19 @@ LOGIN_MODE         = os.environ.get("LOGIN_MODE", "wa").strip().lower()
 PUBLIC_URL         = os.environ.get("PUBLIC_URL", "https://purewash-smart-locker.onrender.com").rstrip("/")
 DEFAULT_LOCKER     = os.environ.get("DEFAULT_LOCKER", "locker1")
 LINK_TTL           = 15 * 60          # the "open your locker" link in WhatsApp works for 15 minutes
+
+# Razorpay: customers pay online before pickup; the door unlocks only after Razorpay confirms.
+# Add these three in Render -> Environment. Payments switch on as soon as the key is there.
+RAZORPAY_KEY_ID         = os.environ.get("RAZORPAY_KEY_ID", "").strip()
+RAZORPAY_KEY_SECRET     = os.environ.get("RAZORPAY_KEY_SECRET", "").strip()
+RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip()
+# Free option (no gateway): customer pays your UPI ID, shares the payment screenshot on WhatsApp,
+# staff check the bank app and tap Approve. Used when UPI_ID is set and Razorpay keys are not.
+UPI_ID                  = os.environ.get("UPI_ID", "").strip()
+UPI_NAME                = os.environ.get("UPI_NAME", "Purewash Laundry").strip()
+AUTO_APPROVE_TRUSTED    = int(os.environ.get("AUTO_APPROVE_TRUSTED", "0") or 0)  # 0 = always ask staff
+PAY_MODE                = "razorpay" if (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) else ("upi" if UPI_ID else "")
+PAYMENTS_ON             = bool(PAY_MODE) and os.environ.get("PAY_BEFORE_PICKUP", "1") != "0"
 
 # ---------------- PRICES (edit here; the locker page and staff portal read these) ----------------
 # Wash services: 2 kg or more -> charged per kg; under 2 kg -> charged per piece.
@@ -158,7 +171,9 @@ def init_db():
     # Columns added later (service, counts, price). Safe to run on every start.
     for col, typ in (("service", "TEXT"), ("item_count", "INTEGER"), ("special_items", "INTEGER"),
                      ("staff_count", "INTEGER"), ("weight_kg", "REAL"), ("amount", "INTEGER"),
-                     ("price_note", "TEXT")):
+                     ("price_note", "TEXT"), ("paid_at", "INTEGER"), ("paid_amount", "INTEGER"),
+                     ("payment_ref", "TEXT"), ("pay_order_id", "TEXT"),
+                     ("pay_claimed_at", "INTEGER"), ("pay_proof", "TEXT")):
         try:
             if USE_PG:
                 con.execute(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {typ}")
@@ -281,6 +296,27 @@ def send_text(wa_id, text):
         print("WhatsApp text failed:", e)
         return False
 
+def send_button(wa_id, body, button_text, url, footer=None):
+    """WhatsApp message with one tappable button that opens a web page (only inside the
+    24h window, free). Falls back to plain text with the link if WhatsApp refuses it."""
+    if not WHATSAPP_TOKEN or not WHATSAPP_PHONE_ID:
+        print(f"[whatsapp button -> {wa_id}] {body} [{button_text}: {url}]"); return True
+    inter = {"type": "cta_url", "body": {"text": body[:1024]},
+             "action": {"name": "cta_url", "parameters": {"display_text": button_text[:20], "url": url}}}
+    if footer:
+        inter["footer"] = {"text": footer[:60]}
+    try:
+        r = requests.post(f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{WHATSAPP_PHONE_ID}/messages",
+                          headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}"},
+                          json={"messaging_product": "whatsapp", "recipient_type": "individual",
+                                "to": wa_id, "type": "interactive", "interactive": inter}, timeout=8)
+        if r.ok:
+            return True
+        print("WhatsApp button failed, sending text instead:", r.status_code, r.text[:300])
+    except Exception as e:
+        print("WhatsApp button failed, sending text instead:", e)
+    return send_text(wa_id, f"{body}\n\n{button_text}: {url}")
+
 # ---------------- HELPERS ----------------
 # Pending "open this door" commands for the ESP32. Kept in memory, not in the
 # database: the ESP32 polls every few seconds, and a command only lives 2 minutes,
@@ -364,13 +400,15 @@ def my_compartment():
         return jsonify(found=False)          # only the verified owner of a number can see its order
     db = get_db()
     # Customer pickup = a RETURNED order (clean laundry waiting) for this phone
-    row = db.execute("""SELECT return_compartment, amount, service, staff_count FROM orders
+    row = db.execute("""SELECT id, return_compartment, amount, service, staff_count, paid_at, pay_claimed_at FROM orders
                         WHERE locker_id=? AND customer_phone=? AND status='RETURNED'
                         ORDER BY id DESC LIMIT 1""", (locker_id, phone)).fetchone()
     if row and row["return_compartment"]:
         svc = PRICES.get(row["service"] or "", {}).get("label")
         return jsonify(found=True, compartment=row["return_compartment"], amount=row["amount"],
-                       service=svc, items=row["staff_count"])
+                       service=svc, items=row["staff_count"], order_id=row["id"],
+                       paid=bool(row["paid_at"]), pay_due=payment_due(row) > 0, pay_mode=PAY_MODE,
+                       claimed=bool(row["pay_claimed_at"]))
     return jsonify(found=False)
 
 # ---------------- CUSTOMER: open (dropoff / pickup) ----------------
@@ -623,14 +661,15 @@ def _send_locker_link(wa_id, wa_name, locker_id, verified_page=False, gap=10):
     first = name.split()[0] if name != "Customer" else "there"
     link = make_locker_link(locker_id, phone, name)
     if verified_page:
-        msg = (f"✅ Hi {first}, you're verified! Go back to the locker page, it carries on by itself.\n\n"
-               f"Or tap here to open the locker:\n{link}")
+        send_button(wa_id, f"✅ Hi {first}, you're verified! Go back to the locker page, it carries on by itself. "
+                           f"Or tap below.", "Open Locker", link)
     else:
-        msg = (f"Hi {first}! 👋 Tap below to open the Purewash Smart Locker:\n{link}\n"
-               f"(link works for 15 min)\n\n"
-               f"Questions or need help? This is an automatic number, so please message our team here: "
-               f"https://wa.me/{WA_SUPPORT_NUMBER}")
-    send_text(wa_id, msg)
+        send_button(wa_id,
+                    f"Hi {first}! 👋 Welcome to the Purewash Smart Locker. Tap the button below to open it, "
+                    f"no forms or codes needed.\n\n"
+                    f"Questions or need help? This is an automatic number, so please message our team "
+                    f"anytime: https://wa.me/{WA_SUPPORT_NUMBER}",
+                    "Open Locker", link, footer="Button works for 15 minutes")
 
 @app.route("/api/open", methods=["POST"])
 def open_compartment():
@@ -677,6 +716,8 @@ def open_compartment():
         order = find_ready_order(locker_id, phone, compartment)
         if not order:
             return jsonify(ok=False, error="No ready laundry found for you in that compartment."), 403
+        if payment_due(order):
+            return jsonify(ok=False, pay=True, error="Please pay for your order first, then the door will open."), 402
         if needs_verify:
             token, text, link = _new_pending("PICKUP", locker_id, compartment, name, phone, order["id"])
             return jsonify(ok=True, verify=True, token=token, text=text, wa_link=link, compartment=compartment)
@@ -702,6 +743,9 @@ def handle_incoming_whatsapp(wa_id, wa_name, text):
     if STAFF_WHATSAPP and wa_id == STAFF_WHATSAPP:
         send_text(wa_id, "✅ Staff alerts are on. For the next 24 hours they come here as free messages. "
                          "Send any message here each morning to keep it that way.")
+        return True
+    # Payment screenshot / "I've paid" from a customer whose laundry is waiting
+    if _claim_payment(wa_id, wa_name, text):
         return True
     m = re.search(r"\b(DROP|PICK)\s*-?\s*(\d{4})\b", text or "", re.IGNORECASE)
     if m:
@@ -856,6 +900,7 @@ def staff_required(f):
     @wraps(f)
     def wrap(*a, **k):
         if not session.get("staff"):
+            session["after_login"] = request.path
             return redirect(url_for("staff_login"))
         return f(*a, **k)
     return wrap
@@ -866,7 +911,8 @@ def staff_login():
     if request.method == "POST":
         if request.form.get("password") == STAFF_PASSWORD:
             session["staff"] = True
-            return redirect(url_for("staff_home"))
+            nxt = session.pop("after_login", "") or ""
+            return redirect(nxt if nxt.startswith("/staff/") and "/api/" not in nxt else url_for("staff_home"))
         error = "Wrong password."
     return render_template("staff_login.html", error=error)
 
@@ -1039,6 +1085,274 @@ def staff_open_comp():
     locker_id = data.get("locker_id","locker1"); comp = int(data.get("compartment"))
     set_unlock(locker_id, comp, -1)
     return jsonify(ok=True, opened=comp)
+
+# ---------------- Payments (Razorpay) ----------------
+# Flow: pickup page -> "Pay ₹X" -> Razorpay checkout (UPI/cards) -> Razorpay confirms to us
+# (instantly via the page, and again via the webhook in case the customer closes the page)
+# -> order marked paid -> customer gets "Open Locker" and staff get a WhatsApp alert.
+def payment_due(order):
+    """Amount still to pay before pickup (0 = free to open)."""
+    if not PAYMENTS_ON or not order:
+        return 0
+    keys = order.keys() if hasattr(order, "keys") else order
+    if "paid_at" in keys and order["paid_at"]:
+        return 0
+    return int(order["amount"] or 0)
+
+def _rzp(method, path, **kw):
+    return requests.request(method, f"https://api.razorpay.com/v1{path}",
+                            auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET), timeout=10, **kw)
+
+def _hmac_ok(message, secret, signature):
+    import hashlib, hmac
+    if not secret or not signature:
+        return False
+    good = hmac.new(secret.encode(), message if isinstance(message, bytes) else message.encode(),
+                    hashlib.sha256).hexdigest()
+    return hmac.compare_digest(good, signature)
+
+def mark_paid(order_id, amount_paise, payment_ref, how="Razorpay"):
+    """Record the payment once (safe to call twice: page + webhook) and tell everyone."""
+    db = get_db()
+    order = db.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+    if not order or order["paid_at"]:
+        return False
+    rupees = int(round((amount_paise or 0) / 100)) if how == "Razorpay" else int(order["amount"] or 0)
+    if how == "Razorpay" and rupees < int(order["amount"] or 0):
+        notify_staff(f"⚠️ Order #{order_id}: Razorpay payment {payment_ref} was ₹{rupees}, "
+                     f"but the bill is ₹{order['amount']}. Door NOT unlocked. Please check.",
+                     "staff_alert", [order_id, f"paid Rs {rupees} but bill is Rs {order['amount']}. Please check."])
+        return False
+    db.execute("UPDATE orders SET paid_at=?, paid_amount=?, payment_ref=?, updated_at=? WHERE id=? AND paid_at IS NULL",
+               (int(time.time()), rupees, payment_ref, int(time.time()), order_id))
+    db.commit()
+    notify_staff(f"💰 PAID · Order #{order_id} · ₹{rupees} via {how}\n"
+                 f"{order['customer_name']} (+91 {order['customer_phone']}) can now open "
+                 f"compartment {order['return_compartment']}. Ref: {payment_ref}",
+                 "staff_alert", [order_id, f"paid Rs {rupees} via {how}. Customer can now open compartment {order['return_compartment']}."])
+    wa_id = "91" + order["customer_phone"]
+    if window_open(wa_id):          # free message only inside the 24h window
+        link = make_locker_link(order["locker_id"], order["customer_phone"], order["customer_name"])
+        send_button(wa_id, f"✅ Payment of ₹{rupees} received for order #{order_id}. Thank you!\n\n"
+                           f"Your laundry is in compartment {order['return_compartment']}. Tap below to open it.",
+                    "Open Locker", link, footer="Button works for 15 minutes")
+    return True
+
+@app.route("/api/pay/create", methods=["POST"])
+def pay_create():
+    """Start a Razorpay payment for the customer's ready order."""
+    if not PAYMENTS_ON:
+        return jsonify(ok=False, error="Online payment is not set up yet."), 400
+    data = request.get_json(silent=True) or {}
+    phone = _verified_phone()
+    if not phone:
+        return jsonify(ok=False, error="Please verify your number first."), 403
+    db = get_db()
+    order = db.execute("SELECT * FROM orders WHERE id=? AND customer_phone=? AND status='RETURNED'",
+                       (data.get("order_id"), phone)).fetchone()
+    if not order:
+        return jsonify(ok=False, error="We couldn't find a ready order for your number."), 404
+    due = payment_due(order)
+    if not due:
+        return jsonify(ok=True, paid=True)
+    try:
+        r = _rzp("POST", "/orders", json={"amount": due * 100, "currency": "INR",
+                                          "receipt": f"PW-{order['id']}",
+                                          "notes": {"order_id": str(order["id"]), "locker": order["locker_id"],
+                                                    "phone": phone}})
+        if not r.ok:
+            print("Razorpay order failed:", r.status_code, r.text[:300])
+            return jsonify(ok=False, error="Payment couldn't start. Please try again."), 502
+        rz = r.json()
+    except Exception as e:
+        print("Razorpay order failed:", e)
+        return jsonify(ok=False, error="Payment couldn't start. Please try again."), 502
+    db.execute("UPDATE orders SET pay_order_id=? WHERE id=?", (rz["id"], order["id"]))
+    db.commit()
+    return jsonify(ok=True, key=RAZORPAY_KEY_ID, rzp_order_id=rz["id"], amount=due * 100,
+                   name=order["customer_name"], phone=phone, order_id=order["id"])
+
+@app.route("/api/pay/verify", methods=["POST"])
+def pay_verify():
+    """Razorpay checkout finished on the page: check its signature and mark the order paid."""
+    data = request.get_json(silent=True) or {}
+    rz_order, rz_pay, sig = data.get("razorpay_order_id"), data.get("razorpay_payment_id"), data.get("razorpay_signature")
+    if not _hmac_ok(f"{rz_order}|{rz_pay}", RAZORPAY_KEY_SECRET, sig):
+        return jsonify(ok=False, error="We couldn't confirm this payment. If money was taken, contact us."), 400
+    db = get_db()
+    order = db.execute("SELECT * FROM orders WHERE pay_order_id=?", (rz_order,)).fetchone()
+    if not order:
+        return jsonify(ok=False, error="Order not found."), 404
+    if not order["paid_at"]:
+        mark_paid(order["id"], int(order["amount"] or 0) * 100, rz_pay)
+    order = db.execute("SELECT paid_at FROM orders WHERE id=?", (order["id"],)).fetchone()
+    return jsonify(ok=bool(order["paid_at"]))
+
+@app.route("/razorpay/webhook", methods=["POST"])
+def razorpay_webhook():
+    """Razorpay calls this when a payment succeeds, even if the customer closed the page."""
+    raw = request.get_data()
+    if not _hmac_ok(raw, RAZORPAY_WEBHOOK_SECRET, request.headers.get("X-Razorpay-Signature")):
+        return "bad signature", 400
+    try:
+        ev = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return "bad body", 400
+    if ev.get("event") in ("payment.captured", "order.paid"):
+        pay = ((ev.get("payload") or {}).get("payment") or {}).get("entity") or {}
+        rz_order = pay.get("order_id")
+        if rz_order:
+            order = get_db().execute("SELECT id FROM orders WHERE pay_order_id=?", (rz_order,)).fetchone()
+            if order:
+                mark_paid(order["id"], pay.get("amount"), pay.get("id"))
+    return "ok", 200
+
+@app.route("/api/pay/status")
+def pay_status():
+    phone = _verified_phone()
+    row = get_db().execute("SELECT paid_at FROM orders WHERE id=? AND customer_phone=?",
+                           (request.args.get("order_id"), phone or "-")).fetchone()
+    return jsonify(paid=bool(row and row["paid_at"]))
+
+@app.route("/staff/api/mark-paid", methods=["POST"])
+@staff_required
+def staff_mark_paid():
+    """Customer paid by cash or direct UPI: staff unlock pickup by hand."""
+    data = request.get_json(force=True)
+    ok = mark_paid(data.get("order_id"), 0, f"staff:{(data.get('how') or 'cash/UPI')[:20]}",
+                   how=(data.get("how") or "cash/UPI")[:20])
+    return jsonify(ok=ok)
+
+# ---------------- Payments without a gateway (PAY_MODE = "upi") ----------------
+# Customer pays our UPI ID from their own app -> shares the payment screenshot on WhatsApp ->
+# staff get an alert with the screenshot and a one-tap Approve -> the pickup page unlocks.
+# A screenshot alone is NOT proof (fake-payment apps exist), so a person checks the bank app.
+def upi_link(order):
+    q = urllib.parse.urlencode({"pa": UPI_ID, "pn": UPI_NAME, "am": f"{int(order['amount'] or 0)}.00",
+                                "cu": "INR", "tn": f"Purewash order {order['id']}"},
+                               quote_via=lambda v, safe, enc, err: urllib.parse.quote(v, safe="@"))
+    return f"upi://pay?{q}"
+
+@app.route("/api/pay/upi")
+def pay_upi():
+    phone = _verified_phone()
+    order = get_db().execute("SELECT * FROM orders WHERE id=? AND customer_phone=? AND status='RETURNED'",
+                             (request.args.get("order_id"), phone or "-")).fetchone()
+    if PAY_MODE != "upi" or not order:
+        return jsonify(ok=False, error="Order not found."), 404
+    import segno, io
+    link = upi_link(order)
+    buf = io.BytesIO()
+    segno.make(link, error="m").save(buf, kind="svg", scale=6, border=2, dark="#04405a", light="#ffffff")
+    text = (f"Hi Purewash, I've paid ₹{order['amount']} for order #{order['id']}. "
+            f"Sending the payment screenshot now.")
+    return jsonify(ok=True, upi_link=link, upi_id=UPI_ID, amount=order["amount"], order_id=order["id"],
+                   qr_svg=buf.getvalue().decode(),
+                   share_link=f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}")
+
+def _claim_payment(wa_id, wa_name, text):
+    """A customer with an unpaid ready order sent a screenshot / 'paid' message. True = handled."""
+    if not (PAYMENTS_ON and PAY_MODE == "upi"):
+        return False
+    is_media = bool(re.match(r"\[(image|document):", text or ""))
+    says_paid = bool(re.search(r"\b(paid|payment|pay(ed)?|sent|transferred|upi)\b", text or "", re.I))
+    if not (is_media or says_paid):
+        return False
+    db = get_db()
+    order = db.execute("""SELECT * FROM orders WHERE customer_phone=? AND status='RETURNED' AND paid_at IS NULL
+                          AND amount IS NOT NULL AND amount > 0 ORDER BY id DESC LIMIT 1""",
+                       (clean_phone(wa_id),)).fetchone()
+    if not order:
+        return False
+    media_id = re.match(r"\[(?:image|document):([^\]]*)\]", text).group(1) if is_media else None
+    first_claim = not order["pay_claimed_at"]
+    db.execute("UPDATE orders SET pay_claimed_at=COALESCE(pay_claimed_at, ?), pay_proof=COALESCE(?, pay_proof) WHERE id=?",
+               (int(time.time()), media_id, order["id"]))
+    db.commit()
+    # Regular customers can be approved automatically (optional; staff still double-check later)
+    if media_id and AUTO_APPROVE_TRUSTED:
+        n = db.execute("SELECT COUNT(*) AS n FROM orders WHERE customer_phone=? AND paid_at IS NOT NULL",
+                       (order["customer_phone"],)).fetchone()["n"]
+        if n >= AUTO_APPROVE_TRUSTED:
+            mark_paid(order["id"], 0, f"auto:{media_id[:12]}", how="UPI (auto-approved, please check bank)")
+            return True
+    if media_id or first_claim:
+        review = f"{PUBLIC_URL}/staff/pay/{order['id']}"
+        notify_staff(f"💳 CHECK PAYMENT · Order #{order['id']} · ₹{order['amount']}\n"
+                     f"{order['customer_name']} (+91 {order['customer_phone']}) says they paid by UPI"
+                     f"{' and sent a screenshot' if media_id else ''}.\n"
+                     f"Check your bank / PhonePe Business app, then approve here: {review}",
+                     "staff_alert", [order["id"], f"says paid Rs {order['amount']} by UPI. Check bank app, then approve: {review}"])
+    if media_id:
+        send_text(wa_id, f"Thanks {_clean_name(wa_name).split()[0]}! 🙏 We've got your payment screenshot for "
+                         f"order #{order['id']}. We're confirming it now, the locker page will unlock as soon as it's "
+                         f"done (usually a few minutes).")
+    elif first_claim:
+        send_text(wa_id, f"Thanks! Please send the payment screenshot here for order #{order['id']} "
+                         f"(₹{order['amount']}) so we can confirm it.")
+    return True
+
+@app.route("/staff/media/<int:order_id>")
+@staff_required
+def staff_media(order_id):
+    """Shows the customer's payment screenshot (fetched from WhatsApp)."""
+    row = get_db().execute("SELECT pay_proof FROM orders WHERE id=?", (order_id,)).fetchone()
+    if not row or not row["pay_proof"] or not WHATSAPP_TOKEN:
+        return "No screenshot", 404
+    h = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    try:
+        meta = requests.get(f"https://graph.facebook.com/{WHATSAPP_API_VERSION}/{row['pay_proof']}", headers=h, timeout=8).json()
+        img = requests.get(meta["url"], headers=h, timeout=15)
+        return img.content, 200, {"Content-Type": meta.get("mime_type", "image/jpeg"), "Cache-Control": "private, max-age=600"}
+    except Exception as e:
+        print("Screenshot fetch failed:", e)
+        return "Screenshot not available", 502
+
+@app.route("/staff/pay/<int:order_id>")
+@staff_required
+def staff_pay_page(order_id):
+    o = get_db().execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+    if not o:
+        return "Order not found", 404
+    return render_template_string(STAFF_PAY_HTML, o=o)
+
+@app.route("/staff/api/reject-pay", methods=["POST"])
+@staff_required
+def staff_reject_pay():
+    data = request.get_json(force=True)
+    db = get_db()
+    o = db.execute("SELECT * FROM orders WHERE id=?", (data.get("order_id"),)).fetchone()
+    if not o or o["paid_at"]:
+        return jsonify(ok=False)
+    db.execute("UPDATE orders SET pay_claimed_at=NULL, pay_proof=NULL WHERE id=?", (o["id"],))
+    db.commit()
+    wa_id = "91" + o["customer_phone"]
+    if window_open(wa_id):
+        send_text(wa_id, f"Sorry, we couldn't find your payment of ₹{o['amount']} for order #{o['id']} yet. "
+                         f"Please check it went through, or message our team: https://wa.me/{WA_SUPPORT_NUMBER}")
+    return jsonify(ok=True)
+
+STAFF_PAY_HTML = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Check payment #{{o.id}}</title><style>
+body{font-family:system-ui,sans-serif;background:#04405a;color:#fff;margin:0;padding:18px}
+.card{background:#fff;color:#0f1729;border-radius:16px;padding:18px;max-width:480px;margin:auto}
+h1{font-size:20px;margin:0 0 4px}.amt{font-size:34px;font-weight:800;color:#0a8a7e;margin:10px 0}
+img{width:100%;border-radius:12px;border:1px solid #ddd;margin:12px 0}.muted{color:#5b6475;font-size:14px}
+button{width:100%;padding:15px;border:0;border-radius:12px;font-size:16px;font-weight:700;margin-top:10px}
+.ok{background:#22d3b4;color:#04202a}.no{background:#fde8e6;color:#b42318}.done{background:#e9f9ef;color:#1a7a4a;padding:12px;border-radius:12px;font-weight:700}
+</style></head><body><div class=card>
+<h1>Order #{{o.id}} · {{o.customer_name}}</h1><div class=muted>+91 {{o.customer_phone}} · Compartment {{o.return_compartment or '-'}}</div>
+<div class=amt>₹{{o.amount}}</div>
+{% if o.paid_at %}<div class=done>✅ Already marked paid ({{o.payment_ref}})</div>
+{% else %}
+<div class=muted>1. Open your bank / PhonePe Business app and find ₹{{o.amount}}{% if o.customer_name %} from {{o.customer_name}}{% endif %}.<br>2. Only approve if the money is really there.</div>
+{% if o.pay_proof %}<img src="/staff/media/{{o.id}}" alt="Payment screenshot">{% else %}<p class=muted>No screenshot sent yet.</p>{% endif %}
+<button class=ok onclick="act('/staff/api/mark-paid',{order_id:{{o.id}},how:'UPI'},'Approve payment of ₹{{o.amount}}? The customer can then open the locker.')">✅ Money received, approve</button>
+<button class=no onclick="act('/staff/api/reject-pay',{order_id:{{o.id}}},'Tell the customer we could not find the payment?')">Not received</button>
+{% endif %}
+<p class=muted style="margin-top:16px"><a href="/staff">Back to all orders</a></p></div>
+<script>async function act(u,b,q){if(!confirm(q))return;const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();alert(d.ok?'Done.':'Could not update (maybe already done).');location.reload()}</script>
+</body></html>"""
 
 # ---------------- WhatsApp webhook (whatsapp_webhook.py) ----------------
 from whatsapp_webhook import wa_bp, register_message_handler
