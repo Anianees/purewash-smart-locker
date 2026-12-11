@@ -60,7 +60,7 @@ DEVICE_DAYS        = 90               # a verified phone is remembered in that b
 OTP_RESEND_GAP     = 30               # seconds between code requests for one number
 OTP_MAX_PER_HOUR   = 5
 OTP_MAX_TRIES      = 5
-AUTO_REPLY_EVERY   = 12 * 60 * 60     # auto-reply to the same customer at most every 12 hours
+AUTO_REPLY_EVERY   = 10 * 60          # repeat the auto-reply to the same customer at most every 10 minutes
 
 # How customers prove their number on the locker page:
 #   "wa"  (default) - they send a WhatsApp message (from the locker QR or a button on the page)
@@ -337,7 +337,7 @@ def locker_label(locker_id):
     return f"{m.group(1).capitalize()} {m.group(2)}" if m else (locker_id or "").capitalize()
 
 def wa_start_link(locker_id, code=None):
-    text = f"Hi Purewash, open {locker_label(locker_id)}"
+    text = "Hi Purewash"
     if code:
         text += f" (code {code})"
     return f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}"
@@ -614,20 +614,22 @@ def magic_login():
         _used_links[info.get("j")] = now
     return _remember(jsonify(ok=True, phone=info["p"], name=info["n"]), info["p"], info["n"])
 
-def _send_locker_link(wa_id, wa_name, locker_id, verified_page=False):
+def _send_locker_link(wa_id, wa_name, locker_id, verified_page=False, gap=10):
     phone, name = clean_phone(wa_id), _clean_name(wa_name)
     now = time.time()
-    if now - _link_sent.get(wa_id, 0) < 10:
+    if now - _link_sent.get(wa_id, 0) < gap:
         return
     _link_sent[wa_id] = now
     first = name.split()[0] if name != "Customer" else "there"
     link = make_locker_link(locker_id, phone, name)
     if verified_page:
         msg = (f"✅ Hi {first}, you're verified! Go back to the locker page, it carries on by itself.\n\n"
-               f"Or tap here to open {locker_label(locker_id)}:\n{link}")
+               f"Or tap here to open the locker:\n{link}")
     else:
-        msg = (f"Hi {first}! 👋 Tap here to open Purewash {locker_label(locker_id)}:\n{link}\n\n"
-               f"No forms or codes needed, this link already knows it's you. It works for 15 minutes.")
+        msg = (f"Hi {first}! 👋 Tap below to open the Purewash Smart Locker:\n{link}\n"
+               f"(link works for 15 min)\n\n"
+               f"Questions or need help? This is an automatic number, so please message our team here: "
+               f"https://wa.me/{WA_SUPPORT_NUMBER}")
     send_text(wa_id, msg)
 
 @app.route("/api/open", methods=["POST"])
@@ -770,20 +772,15 @@ def handle_incoming_whatsapp(wa_id, wa_name, text):
             return True
         # an old/unknown code: fall through and just send a fresh link below
 
-    # From the locker QR (or anyone typing "locker"): reply with a one-tap link
+    # From the locker QR ("Hi Purewash"), or anyone typing "locker": reply with a one-tap link
     ml = re.search(r"\blocker\s*-?\s*(\d+)?", text or "", re.IGNORECASE)
-    if ml:
-        _send_locker_link(wa_id, wa_name, f"locker{ml.group(1)}" if ml.group(1) else DEFAULT_LOCKER)
+    if ml or re.fullmatch(r"\s*(hi|hello|hey)?\s*,?\s*pure\s*wash[\s.!]*", text or "", re.IGNORECASE):
+        _send_locker_link(wa_id, wa_name, f"locker{ml.group(1)}" if ml and ml.group(1) else DEFAULT_LOCKER)
         return True
 
-    # Any other message: point the customer to the staff chat number (at most every 12 hours),
-    # and let the webhook forward their message to staff on Telegram.
-    now = time.time()
-    if now - _auto_replied.get(wa_id, 0) > AUTO_REPLY_EVERY:
-        _auto_replied[wa_id] = now
-        send_text(wa_id, "Hi! This number sends automatic Purewash updates.\n\n"
-                         "🧺 Using the smart locker? Reply *LOCKER* and we'll send your link.\n"
-                         f"💬 To chat with our team, tap here: https://wa.me/{WA_SUPPORT_NUMBER}")
+    # Any other message: the same one reply (locker link + team number), at most every 10 minutes
+    # while they keep typing, and the message is forwarded to staff.
+    _send_locker_link(wa_id, wa_name, DEFAULT_LOCKER, gap=AUTO_REPLY_EVERY)
     who = wa_name or wa_id
     notify_staff(f"📩 WhatsApp from {who} (+{wa_id}):\n{text}\nReply to them here: https://wa.me/{wa_id}",
                  "staff_customer_message", [who, wa_id, text])
