@@ -139,7 +139,13 @@ function renderOrders(ords, comps){
     else if(o.status==='READY')
       actions=`<button class="a-primary" onclick="openReturn(${o.id})">Return Clean</button>`;
     else if(o.status==='RETURNED')
-      actions=`<span class="meta">Waiting for customer pickup — Comp ${o.return_compartment}</span>`;
+      actions= o.paid_at
+        ? `<span class="meta">Paid ✅ · Waiting for customer pickup (Comp ${o.return_compartment})</span>`
+        : o.pay_claimed_at
+          ? `<span class="meta" style="color:#c47a2c;font-weight:700">💳 Customer says paid · check bank app</span>
+             <a class="a-primary" href="/staff/pay/${o.id}" style="text-decoration:none;text-align:center">Check &amp; approve</a>`
+          : `<span class="meta">Waiting for payment · Comp ${o.return_compartment}</span>
+             <button class="a-soft" onclick="markPaid(${o.id},${o.amount||0})">Mark paid (cash/UPI)</button>`;
     const comp = o.status==='RETURNED'? o.return_compartment : o.drop_compartment;
     const mism = o.staff_count!=null && o.item_count!=null && o.staff_count!==o.item_count;
     const chips = [
@@ -147,7 +153,7 @@ function renderOrders(ords, comps){
       o.item_count?`<span class="chip">Customer: ${o.item_count} items</span>`:'',
       o.staff_count!=null?`<span class="chip ${mism?'warn':''}">Counted: ${o.staff_count}${o.weight_kg?` · ${o.weight_kg} kg`:''}</span>`:'',
       o.special_items?`<span class="chip warn">Delicate/heavy items</span>`:'',
-      o.amount!=null?`<span class="chip amt">₹${o.amount}</span>`:''
+      o.amount!=null?`<span class="chip amt">₹${o.amount}${o.paid_at?' · PAID':''}</span>`:''
     ].join('');
     return `<div class="order">
       <div class="top">
@@ -161,6 +167,11 @@ function renderOrders(ords, comps){
   }).join('');
 }
 
+async function markPaid(id,amt){
+  if(!confirm(`Confirm you received ₹${amt} for order #${id}? The customer will be able to open the locker.`)) return;
+  const r=await fetch('/staff/api/mark-paid',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:id,how:'cash/UPI'})});
+  const d=await r.json(); if(!d.ok) alert('Could not mark as paid (maybe already paid).'); load();
+}
 async function collect(id){
   if(!confirm('Open the compartment and collect this laundry for washing?')) return;
   const r=await fetch('/staff/api/collect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({order_id:id})});
