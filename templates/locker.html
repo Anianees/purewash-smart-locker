@@ -216,6 +216,11 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 
+.pay-btn{width:100%;margin-top:12px;padding:15px;border:0;border-radius:var(--r-sm,14px);background:#22d3b4;color:#04202a;font:inherit;font-weight:800;font-size:1rem;cursor:pointer}.pay-btn:disabled{opacity:.7}
+.pay-note{font-size:12px;opacity:.65;text-align:center;margin-top:6px}.msg.ok{background:rgba(34,211,180,.14);color:#7ef2dc;border:1px solid rgba(34,211,180,.35);border-radius:12px;padding:10px 12px;margin-top:10px;font-size:14px}
+.pay-btn.upi,.pay-btn.wa{display:block;text-align:center;text-decoration:none;box-sizing:border-box}.pay-btn.wa{background:#25d366;color:#03240f}
+.upi-step{display:flex;gap:12px;margin-top:16px;text-align:left}.upi-step .n{flex:none;width:28px;height:28px;border-radius:50%;background:rgba(34,211,180,.18);color:#22d3b4;display:grid;place-items:center;font-weight:800}.upi-step>div{flex:1}
+.upi-qr{margin-top:10px;font-size:13px;opacity:.9}.upi-qr summary{cursor:pointer;color:#7ef2dc}.upi-qr svg{display:block;width:200px;height:auto;margin:10px auto;border-radius:10px}.upi-wait{opacity:.7;text-align:center;margin-top:10px}
 </style>
 </head>
 <body><svg aria-hidden="true" height="0" style="position:absolute" width="0"><defs>
@@ -373,6 +378,47 @@ function loginStep(){return LOGIN_MODE==="otp"?"step-details":"step-wa"}
 function signedIn(phone,name){state.phone=phone;state.name=name||"Customer";state.verifiedPhone=phone;
   document.getElementById("whoName").textContent=state.name;document.getElementById("whoPhone").textContent="+91 "+phone;
   document.getElementById("who").classList.remove("hidden");document.getElementById("choiceBack").classList.add("hidden");showStep("step-choice")}
+
+/* ---- Pay before pickup (Razorpay) ---- */
+function showBill(d){const box=document.getElementById("amountBox"),open=document.getElementById("btn-open");
+  const what=`<small>${d.service||""}${d.items?" · "+d.items+" items":""}</small>`;
+  if(d.pay_due&&d.pay_mode==="upi"){showUpi(d,what);open.classList.add("hidden");return}
+  if(d.pay_due){box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div>
+      <button class="btn pay-btn" id="payBtn" onclick="payNow()">Pay ₹${d.amount} &amp; unlock</button>
+      <div class="pay-note">UPI, cards or netbanking · secured by Razorpay</div><div id="payErr"></div>`;open.classList.add("hidden")}
+  else{box.innerHTML=d.amount?`<div class="amount">${d.paid?"✅ Paid":"Amount"}: <b>₹${d.amount}</b><br>${what}</div>`:"";open.classList.remove("hidden")}}
+function loadRzp(){return new Promise((ok,bad)=>{if(window.Razorpay)return ok();const s=document.createElement("script");s.src="https://checkout.razorpay.com/v1/checkout.js";s.onload=ok;s.onerror=bad;document.head.appendChild(s)})}
+async function payNow(){const b=document.getElementById("payBtn"),e=document.getElementById("payErr");e.innerHTML="";b.disabled=true;b.textContent="Opening payment…";
+  try{await loadRzp();const d=await (await fetch("/api/pay/create",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({order_id:state.order.order_id})})).json();
+    if(d.paid){paidNow();return}
+    if(!d.ok)throw new Error(d.error||"Payment couldn't start.");
+    const rzp=new Razorpay({key:d.key,amount:d.amount,currency:"INR",order_id:d.rzp_order_id,name:"Purewash Laundry",
+      description:`Order #${d.order_id}`,prefill:{name:d.name,contact:"+91"+d.phone},theme:{color:"#22d3b4"},
+      handler:async(resp)=>{b.textContent="Confirming payment…";try{const v=await (await fetch("/api/pay/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(resp)})).json();
+          if(v.ok)paidNow();else{waitPaid();e.innerHTML=`<div class="msg err">${v.error||"Still confirming your payment…"}</div>`}}catch(x){waitPaid()}},
+      modal:{ondismiss:()=>{b.disabled=false;b.textContent=`Pay ₹${state.order.amount} & unlock`;waitPaid(true)}}});
+    rzp.on("payment.failed",r=>{e.innerHTML=`<div class="msg err">Payment failed: ${(r.error&&r.error.description)||"please try again"}.</div>`});
+    rzp.open()}
+  catch(x){b.disabled=false;b.textContent=`Pay ₹${state.order.amount} & unlock`;e.innerHTML=`<div class="msg err">${x.message||"Payment couldn't start. Please try again."}</div>`}}
+
+async function showUpi(d,what){const box=document.getElementById("amountBox");
+  box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div><div class="upi-wait">Loading payment…</div>`;
+  try{const u=await (await fetch(`/api/pay/upi?order_id=${d.order_id}`)).json();if(!u.ok)throw 0;
+    box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div>
+      <div class="upi-step"><span class="n">1</span><div><b>Pay with any UPI app</b>
+        <a class="pay-btn upi" href="${u.upi_link}">Pay ₹${u.amount} with UPI</a>
+        <details class="upi-qr"><summary>Paying from another phone? Show QR</summary>${u.qr_svg}<div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ₹${u.amount} · note "order ${u.order_id}"</div></details></div></div>
+      <div class="upi-step"><span class="n">2</span><div><b>Send us the payment screenshot</b>
+        <a class="pay-btn wa" href="${u.share_link}" target="_blank" rel="noopener" onclick="waitPaid()">Share screenshot on WhatsApp</a>
+        <div class="pay-note">We check it and this page unlocks automatically, usually within a few minutes.</div></div></div>
+      <div id="upiStatus">${d.claimed?'<div class="msg ok">⏳ Got your payment details. We\'re confirming it now…</div>':""}</div><div id="payErr"></div>`;
+    if(d.claimed)waitPaid()}
+  catch(x){box.innerHTML+=`<div class="msg err">Couldn't load the payment details. Please try again or message our team.</div>`}}
+let payPoll=null;
+function waitPaid(once){clearInterval(payPoll);let n=0;const check=async()=>{n++;try{const s=await (await fetch(`/api/pay/status?order_id=${state.order.order_id}`)).json();if(s.paid){clearInterval(payPoll);paidNow()}}catch(x){}if(once||n>200)clearInterval(payPoll)};check();if(!once)payPoll=setInterval(check,3000)}
+function paidNow(){clearInterval(payPoll);state.order.paid=true;state.order.pay_due=false;showBill(state.order);
+  document.getElementById("amountBox").insertAdjacentHTML("beforeend",'<div class="msg ok">Payment received. Tap <b>Open</b> below to collect your laundry.</div>')}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&state.order&&state.order.pay_due)waitPaid(true)});
 /* ---- Continue with WhatsApp ---- */
 let wa={token:null,timer:null,until:0};
 async function waPrepare(){const b=document.getElementById("waGo");b.removeAttribute("href");document.getElementById("waGoLabel").textContent="Getting ready…";
@@ -422,13 +468,13 @@ async function forgetMe(){await fetch("/api/forget-me",{method:"POST"});state.ve
 phoneEl.addEventListener("input",()=>{document.getElementById("secureNote").textContent=(state.verifiedPhone&&phoneEl.value===state.verifiedPhone)?"This phone is verified, no code needed":"We'll send a one-time code to this WhatsApp number"});
 document.getElementById("otpInput").addEventListener("input",e=>{e.target.value=e.target.value.replace(/\D/g,"").slice(0,6);if(e.target.value.length===6)verifyOtp()});
 async function chooseAction(action){state.action=action;document.getElementById("btn-dropoff").classList.toggle("active",action==="DROPOFF");document.getElementById("btn-pickup").classList.toggle("active",action==="PICKUP");
-try{if(action==="PICKUP"){const r=await fetch(`/api/my-compartment?locker_id=${encodeURIComponent(LOCKER_ID)}&phone=${encodeURIComponent(state.phone)}`);const data=await r.json();if(!data.found){showStep("step-grid");document.getElementById("grid-label").textContent="Pickup";document.getElementById("grid").innerHTML='<div class="msg err" style="grid-column:1/3">No laundry found for this number. Check the phone number, or choose Drop Off.</div>';document.getElementById("btn-open").classList.add("hidden");return}state.compartment=data.compartment;document.getElementById("amountBox").innerHTML=data.amount?`<div class="amount">Amount to pay: <b>₹${data.amount}</b><br><small>${data.service||""}${data.items?" · "+data.items+" items":""}</small></div>`:"";document.getElementById("grid-label").textContent="Your laundry is in this compartment:";document.getElementById("btn-open").classList.remove("hidden");renderGrid([{compartment:data.compartment,occupied:true}],true);showStep("step-grid")}else{await loadPrices();showStep("step-service")}}catch(e){showStep("step-grid");document.getElementById("grid").innerHTML="";document.getElementById("grid-label").textContent="Locker unavailable";document.getElementById("btn-open").classList.add("hidden");document.getElementById("err3").innerHTML='<div class="msg err">Unable to load the locker right now. Please try again.</div>'}}
+try{if(action==="PICKUP"){const r=await fetch(`/api/my-compartment?locker_id=${encodeURIComponent(LOCKER_ID)}&phone=${encodeURIComponent(state.phone)}`);const data=await r.json();if(!data.found){showStep("step-grid");document.getElementById("grid-label").textContent="Pickup";document.getElementById("grid").innerHTML='<div class="msg err" style="grid-column:1/3">No laundry found for this number. Check the phone number, or choose Drop Off.</div>';document.getElementById("btn-open").classList.add("hidden");return}state.compartment=data.compartment;state.order=data;showBill(data);document.getElementById("grid-label").textContent="Your laundry is in this compartment:";renderGrid([{compartment:data.compartment,occupied:true}],true);showStep("step-grid")}else{await loadPrices();showStep("step-service")}}catch(e){showStep("step-grid");document.getElementById("grid").innerHTML="";document.getElementById("grid-label").textContent="Locker unavailable";document.getElementById("btn-open").classList.add("hidden");document.getElementById("err3").innerHTML='<div class="msg err">Unable to load the locker right now. Please try again.</div>'}}
 async function loadGrid(){const r=await fetch(`/api/availability?locker_id=${encodeURIComponent(LOCKER_ID)}`);if(!r.ok)throw new Error("availability");const comps=await r.json();renderGrid(comps,false)}
 // Screen layout matches the real cabinet: 1-4 down the left, 5-6 top right, 7 (large) bottom right
 const POS={1:["1","1"],2:["1","2"],3:["1","3"],4:["1","4"],5:["2","1"],6:["2","2"],7:["2","3 / span 2"]};
 function renderGrid(comps,isPickup){const grid=document.getElementById("grid");grid.innerHTML="";state.compartment=isPickup?state.compartment:null;comps.forEach(c=>{const div=document.createElement("div");div.className="comp "+(isPickup?"selected":(c.occupied?"occupied":"empty"));if(!isPickup&&POS[c.compartment]){const[col,row]=POS[c.compartment];div.style.gridColumn=col;div.style.gridRow=row;if(c.compartment===7)div.classList.add("big")}div.innerHTML=`<span class="num">${c.compartment}</span><small>${isPickup?"Yours":(c.occupied?"In use":"Available")}</small>`;if(!isPickup&&!c.occupied){div.onclick=()=>{document.querySelectorAll(".comp").forEach(x=>x.classList.remove("selected"));div.classList.add("selected");state.compartment=c.compartment;document.getElementById("err3").innerHTML=""}}grid.appendChild(div)})}
 function setOpening(on){const btn=document.getElementById("btn-open");btn.disabled=on;btn.querySelector(".label").textContent=on?"Opening…":"Open Compartment";btn.querySelector(".arrow").style.display=on?"none":"";btn.querySelector(".spinner").style.display=on?"block":"none"}
-async function openSelected(){const err=document.getElementById("err3");if(!state.compartment){err.innerHTML='<div class="msg err">Please select a compartment.</div>';return}err.innerHTML="";setOpening(true);try{const r=await fetch("/api/open",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({locker_id:LOCKER_ID,name:state.name,phone:state.phone,action:state.action,compartment:state.compartment,service:state.service,item_count:+document.getElementById("itemCount").value,special_items:document.getElementById("specialItems").checked})});const data=await r.json();if(!data.ok){setOpening(false);err.innerHTML=`<div class="msg err">${data.error||"Something went wrong."}</div>`;return}if(data.verify){setOpening(false);startVerify(data);return}document.getElementById("done-msg").textContent=`Compartment ${data.compartment} is opening. Please ${state.action==="PICKUP"?"collect your laundry":"place your laundry inside"} and close the door.`;showStep("step-done")}catch(e){setOpening(false);err.innerHTML='<div class="msg err">Could not open the locker. Please try again.</div>'}}
+async function openSelected(){const err=document.getElementById("err3");if(!state.compartment){err.innerHTML='<div class="msg err">Please select a compartment.</div>';return}err.innerHTML="";setOpening(true);try{const r=await fetch("/api/open",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({locker_id:LOCKER_ID,name:state.name,phone:state.phone,action:state.action,compartment:state.compartment,service:state.service,item_count:+document.getElementById("itemCount").value,special_items:document.getElementById("specialItems").checked})});const data=await r.json();if(!data.ok){setOpening(false);if(data.pay&&state.order){state.order.pay_due=true;state.order.paid=false;showBill(state.order)}err.innerHTML=`<div class="msg err">${data.error||"Something went wrong."}</div>`;return}if(data.verify){setOpening(false);startVerify(data);return}document.getElementById("done-msg").textContent=`Compartment ${data.compartment} is opening. Please ${state.action==="PICKUP"?"collect your laundry":"place your laundry inside"} and close the door.`;showStep("step-done")}catch(e){setOpening(false);err.innerHTML='<div class="msg err">Could not open the locker. Please try again.</div>'}}
 async function loadPrices(){if(!PRICE){const r=await fetch("/api/prices");if(!r.ok)throw new Error("prices");PRICE=await r.json()}document.getElementById("specialNote").textContent=PRICE.special_note;document.getElementById("svcList").innerHTML=PRICE.services.map(s=>`<button type="button" class="svc${state.service===s.code?" sel":""}" data-code="${s.code}" onclick="pickService('${s.code}')"><span><b>${s.label}</b><small>${s.per_kg?"Per kg (2 kg or more)":"Per piece"}</small></span><span class="pr">${s.per_kg?"₹"+s.per_kg+"/kg<small>₹"+s.per_piece+"/pc under 2 kg</small>":"₹"+s.per_piece+"/pc<small>normal clothes</small>"}</span></button>`).join("");document.getElementById("errSvc").innerHTML=""}
 function pickService(code){state.service=code;document.querySelectorAll(".svc").forEach(b=>b.classList.toggle("sel",b.dataset.code===code));document.getElementById("errSvc").innerHTML=""}
 function bumpCount(d){const el=document.getElementById("itemCount");el.value=Math.max(1,Math.min(500,(parseInt(el.value)||0)+d))}
