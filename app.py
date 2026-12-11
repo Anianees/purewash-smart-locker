@@ -1250,6 +1250,20 @@ def pay_upi():
                    qr_svg=buf.getvalue().decode(),
                    share_link=f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}")
 
+@app.route("/api/pay/upi-qr.png")
+def pay_upi_qr_png():
+    """The payment QR as an image the customer can save and scan from their gallery."""
+    phone = _verified_phone()
+    order = get_db().execute("SELECT * FROM orders WHERE id=? AND customer_phone=? AND status='RETURNED'",
+                             (request.args.get("order_id"), phone or "-")).fetchone()
+    if PAY_MODE != "upi" or not order:
+        return "Not found", 404
+    import segno, io
+    buf = io.BytesIO()
+    segno.make(upi_link(order), error="m").save(buf, kind="png", scale=12, border=4, dark="#04405a", light="#ffffff")
+    return buf.getvalue(), 200, {"Content-Type": "image/png",
+                                 "Content-Disposition": f'attachment; filename="purewash-pay-{order["id"]}.png"'}
+
 def _claim_payment(wa_id, wa_name, text):
     """A customer with an unpaid ready order sent a screenshot / 'paid' message. True = handled."""
     if not (PAYMENTS_ON and PAY_MODE == "upi"):
