@@ -62,6 +62,16 @@ OTP_MAX_PER_HOUR   = 5
 OTP_MAX_TRIES      = 5
 AUTO_REPLY_EVERY   = 12 * 60 * 60     # auto-reply to the same customer at most every 12 hours
 
+# How customers prove their number on the locker page:
+#   "wa"  (default) - they send a WhatsApp message (from the locker QR or a button on the page)
+#                     and get a one-tap link back. No forms, no codes.
+#   "otp"           - name + number form, then a code on WhatsApp. Switch to this in Render
+#                     (LOGIN_MODE=otp) once Meta lets us create the locker_otp template.
+LOGIN_MODE         = os.environ.get("LOGIN_MODE", "wa").strip().lower()
+PUBLIC_URL         = os.environ.get("PUBLIC_URL", "https://purewash-smart-locker.onrender.com").rstrip("/")
+DEFAULT_LOCKER     = os.environ.get("DEFAULT_LOCKER", "locker1")
+LINK_TTL           = 15 * 60          # the "open your locker" link in WhatsApp works for 15 minutes
+
 # ---------------- PRICES (edit here; the locker page and staff portal read these) ----------------
 # Wash services: 2 kg or more -> charged per kg; under 2 kg -> charged per piece.
 PRICES = {
@@ -313,7 +323,24 @@ def locker_page(locker_id):
     if clean != locker_id:
         return redirect(f"/locker/{clean}")
     ensure_compartments(locker_id)
-    return render_template("locker.html", locker_id=locker_id)
+    return render_template("locker.html", locker_id=locker_id, login_mode=LOGIN_MODE,
+                           wa_number=WA_API_NUMBER)
+
+@app.route("/start/<locker_id>")
+def start_on_whatsapp(locker_id):
+    """Opens WhatsApp with the 'open my locker' message ready to send (for buttons and links)."""
+    return redirect(wa_start_link(clean_locker_id(locker_id) or DEFAULT_LOCKER))
+
+def locker_label(locker_id):
+    """'locker1' -> 'Locker 1'."""
+    m = re.match(r"([a-z]+)(\d+)$", locker_id or "")
+    return f"{m.group(1).capitalize()} {m.group(2)}" if m else (locker_id or "").capitalize()
+
+def wa_start_link(locker_id, code=None):
+    text = f"Hi Purewash, open {locker_label(locker_id)}"
+    if code:
+        text += f" (code {code})"
+    return f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}"
 
 @app.route("/api/availability")
 def availability():
@@ -333,6 +360,8 @@ def prices():
 def my_compartment():
     locker_id = clean_locker_id(request.args.get("locker_id",""))
     phone = clean_phone(request.args.get("phone"))
+    if REQUIRE_WA_VERIFY and LOGIN_MODE == "wa" and _verified_phone() != phone:
+        return jsonify(found=False)          # only the verified owner of a number can see its order
     db = get_db()
     # Customer pickup = a RETURNED order (clean laundry waiting) for this phone
     row = db.execute("""SELECT return_compartment, amount, service, staff_count FROM orders
@@ -501,7 +530,10 @@ def otp_verify():
             return jsonify(ok=False, error=f"That code is not right. {left} tries left." if left else
                                            "Too many wrong tries. Tap \"Resend code\" for a new one."), 400
         _otps.pop(phone, None)
-    resp = jsonify(ok=True)
+    return _remember(jsonify(ok=True), phone, name)
+
+def _remember(resp, phone, name):
+    """Remember this verified phone in this browser for DEVICE_DAYS."""
     resp.set_cookie("pw_dev", _device_signer.dumps({"p": phone, "n": name}),
                     max_age=DEVICE_DAYS * 86400, httponly=True, samesite="Lax",
                     secure=request.is_secure or request.headers.get("X-Forwarded-Proto") == "https")
@@ -512,6 +544,91 @@ def forget_me():
     resp = jsonify(ok=True)
     resp.delete_cookie("pw_dev")
     return resp
+
+# ---------------- "Continue with WhatsApp" login (LOGIN_MODE=wa) ----------------
+# Two ways in, both prove the number because the message comes from the customer's own WhatsApp:
+#  1. Locker QR -> WhatsApp opens with "Hi Purewash, open Locker 1" -> we reply with a one-tap link.
+#  2. Locker page -> "Continue with WhatsApp" -> message carries a 4-digit code -> the page that is
+#     waiting notices it within 2 seconds and carries on (and they also get the one-tap link).
+_link_signer = URLSafeTimedSerializer(app.secret_key, salt="pw-link")
+_logins = {}               # token -> dict(code, locker_id, created, state, phone, name)
+_used_links = {}           # link nonce -> time used (each link works once)
+_link_sent = {}            # wa_id -> last time we sent a link (stops accidental floods)
+_login_lock = threading.Lock()
+
+def _clean_name(n):
+    n = re.sub(r"[\x00-\x1f<>]", "", (n or "")).strip()[:60]
+    return n or "Customer"
+
+def make_locker_link(locker_id, phone, name):
+    tok = _link_signer.dumps({"p": phone, "n": name, "l": locker_id, "j": secrets.token_urlsafe(6)})
+    return f"{PUBLIC_URL}/locker/{locker_id}?k={tok}"
+
+@app.route("/api/wa-login/start", methods=["POST"])
+def wa_login_start():
+    data = request.get_json(silent=True) or {}
+    locker_id = clean_locker_id(data.get("locker_id")) or DEFAULT_LOCKER
+    now = time.time()
+    with _login_lock:
+        for t in [t for t, p in _logins.items() if now - p["created"] > VERIFY_TTL * 2]:
+            del _logins[t]
+        live = {p["code"] for p in _logins.values() if p["state"] == "pending"}
+        code = f"{secrets.randbelow(9000) + 1000}"
+        while code in live:
+            code = f"{secrets.randbelow(9000) + 1000}"
+        token = secrets.token_urlsafe(16)
+        _logins[token] = dict(code=code, locker_id=locker_id, created=now, state="pending", phone=None, name=None)
+    return jsonify(ok=True, token=token, code=code, wa_link=wa_start_link(locker_id, code),
+                   expires_in=VERIFY_TTL)
+
+@app.route("/api/wa-login/status")
+def wa_login_status():
+    token = request.args.get("token", "")
+    with _login_lock:
+        p = _logins.get(token)
+        if not p or (p["state"] == "pending" and time.time() - p["created"] > VERIFY_TTL):
+            return jsonify(state="expired")
+        if p["state"] != "done":
+            return jsonify(state="pending")
+        _logins.pop(token, None)
+    return _remember(jsonify(state="done", phone=p["phone"], name=p["name"]), p["phone"], p["name"])
+
+@app.route("/api/magic", methods=["POST"])
+def magic_login():
+    """The page calls this with the ?k= link from WhatsApp. (Done by the page, not on page load,
+    so WhatsApp's link preview or a phone's link scanner can't use up the one-time link.)"""
+    data = request.get_json(silent=True) or {}
+    try:
+        info = _link_signer.loads(data.get("k") or "", max_age=LINK_TTL)
+    except Exception:
+        return jsonify(ok=False, error="This link has expired. Send any message to our WhatsApp to get a new one.")
+    now = time.time()
+    with _login_lock:
+        for j in [j for j, t in _used_links.items() if now - t > LINK_TTL * 2]:
+            del _used_links[j]
+        if info.get("j") in _used_links:
+            d = device_phone()
+            if d and d[0] == info["p"]:          # same phone opening it again: fine
+                return jsonify(ok=True, phone=d[0], name=d[1])
+            return jsonify(ok=False, error="This link was already used. Send any message to our WhatsApp to get a new one.")
+        _used_links[info.get("j")] = now
+    return _remember(jsonify(ok=True, phone=info["p"], name=info["n"]), info["p"], info["n"])
+
+def _send_locker_link(wa_id, wa_name, locker_id, verified_page=False):
+    phone, name = clean_phone(wa_id), _clean_name(wa_name)
+    now = time.time()
+    if now - _link_sent.get(wa_id, 0) < 10:
+        return
+    _link_sent[wa_id] = now
+    first = name.split()[0] if name != "Customer" else "there"
+    link = make_locker_link(locker_id, phone, name)
+    if verified_page:
+        msg = (f"✅ Hi {first}, you're verified! Go back to the locker page, it carries on by itself.\n\n"
+               f"Or tap here to open {locker_label(locker_id)}:\n{link}")
+    else:
+        msg = (f"Hi {first}! 👋 Tap here to open Purewash {locker_label(locker_id)}:\n{link}\n\n"
+               f"No forms or codes needed, this link already knows it's you. It works for 15 minutes.")
+    send_text(wa_id, msg)
 
 @app.route("/api/open", methods=["POST"])
 def open_compartment():
@@ -638,13 +755,35 @@ def handle_incoming_whatsapp(wa_id, wa_name, text):
                              f"Please collect your laundry and close the door. Thank you!")
         return True
 
+    # "Continue with WhatsApp" from the locker page: "... (code 4821)"
+    mc = re.search(r"\bcode\s*:?\s*(\d{4})\b", text or "", re.IGNORECASE)
+    if mc:
+        hit = None
+        with _login_lock:
+            for p in _logins.values():
+                if p["code"] == mc.group(1) and p["state"] == "pending" \
+                        and time.time() - p["created"] <= VERIFY_TTL:
+                    p.update(state="done", phone=clean_phone(wa_id), name=_clean_name(wa_name))
+                    hit = p; break
+        if hit:
+            _send_locker_link(wa_id, wa_name, hit["locker_id"], verified_page=True)
+            return True
+        # an old/unknown code: fall through and just send a fresh link below
+
+    # From the locker QR (or anyone typing "locker"): reply with a one-tap link
+    ml = re.search(r"\blocker\s*-?\s*(\d+)?", text or "", re.IGNORECASE)
+    if ml:
+        _send_locker_link(wa_id, wa_name, f"locker{ml.group(1)}" if ml.group(1) else DEFAULT_LOCKER)
+        return True
+
     # Any other message: point the customer to the staff chat number (at most every 12 hours),
     # and let the webhook forward their message to staff on Telegram.
     now = time.time()
     if now - _auto_replied.get(wa_id, 0) > AUTO_REPLY_EVERY:
         _auto_replied[wa_id] = now
-        send_text(wa_id, "Hi! This number sends automatic Purewash updates. To chat with our team, "
-                         f"tap here: https://wa.me/{WA_SUPPORT_NUMBER}")
+        send_text(wa_id, "Hi! This number sends automatic Purewash updates.\n\n"
+                         "🧺 Using the smart locker? Reply *LOCKER* and we'll send your link.\n"
+                         f"💬 To chat with our team, tap here: https://wa.me/{WA_SUPPORT_NUMBER}")
     who = wa_name or wa_id
     notify_staff(f"📩 WhatsApp from {who} (+{wa_id}):\n{text}\nReply to them here: https://wa.me/{wa_id}",
                  "staff_customer_message", [who, wa_id, text])
