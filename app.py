@@ -85,6 +85,10 @@ UPI_NAME                = os.environ.get("UPI_NAME", "Purewash Laundry").strip()
 # GPay for Business, bank merchant QR). GPay/PhonePe refuse "tap to pay" links to personal UPI IDs,
 # so for a personal ID the page offers Copy UPI ID + Save QR instead.
 UPI_MERCHANT            = os.environ.get("UPI_MERCHANT", "0").strip() == "1"
+# For a non-merchant ID, what the GPay/PhonePe/Paytm buttons do (the UPI ID is copied either way):
+#   "payee" - open the app with our UPI ID already filled in, customer types the amount
+#   "open"  - just open the app; customer picks "Pay UPI ID" and pastes
+UPI_APP_MODE            = os.environ.get("UPI_APP_MODE", "payee").strip().lower()
 AUTO_APPROVE_TRUSTED    = int(os.environ.get("AUTO_APPROVE_TRUSTED", "0") or 0)  # 0 = always ask staff
 PAY_MODE                = "razorpay" if (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) else ("upi" if UPI_ID else "")
 PAYMENTS_ON             = bool(PAY_MODE) and os.environ.get("PAY_BEFORE_PICKUP", "1") != "0"
@@ -1231,10 +1235,15 @@ def staff_mark_paid():
 # Customer pays our UPI ID from their own app -> shares the payment screenshot on WhatsApp ->
 # staff get an alert with the screenshot and a one-tap Approve -> the pickup page unlocks.
 # A screenshot alone is NOT proof (fake-payment apps exist), so a person checks the bank app.
-def upi_link(order):
-    q = urllib.parse.urlencode({"pa": UPI_ID, "pn": UPI_NAME, "am": f"{int(order['amount'] or 0)}.00",
-                                "cu": "INR", "tn": f"Purewash order {order['id']}"},
-                               quote_via=lambda v, safe, enc, err: urllib.parse.quote(v, safe="@"))
+def upi_link(order, with_amount=None):
+    """UPI payment link/QR. UPI apps block website-made payment requests that carry an amount
+    unless a bank or gateway has signed them ("UPI risk policy"), so unless UPI_MERCHANT=1 we
+    leave the amount out: the QR then works like a shop's printed QR and the customer types it."""
+    with_amount = UPI_MERCHANT if with_amount is None else with_amount
+    p = {"pa": UPI_ID, "pn": UPI_NAME, "cu": "INR"}
+    if with_amount:
+        p.update(am=f"{int(order['amount'] or 0)}.00", tn=f"Purewash order {order['id']}")
+    q = urllib.parse.urlencode(p, quote_via=lambda v, safe, enc, err: urllib.parse.quote(v, safe="@"))
     return f"upi://pay?{q}"
 
 @app.route("/api/pay/upi")
@@ -1252,7 +1261,7 @@ def pay_upi():
     text = (f"Hi Purewash, I've paid ₹{order['amount']} for order #{order['id']}. "
             f"Sending the payment screenshot now.")
     return jsonify(ok=True, upi_link=link, upi_id=UPI_ID, amount=order["amount"], order_id=order["id"],
-                   merchant=UPI_MERCHANT, upi_name=UPI_NAME,
+                   merchant=UPI_MERCHANT, upi_name=UPI_NAME, app_mode=UPI_APP_MODE,
                    qr_svg=buf.getvalue().decode(),
                    share_link=f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}")
 
