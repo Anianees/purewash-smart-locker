@@ -411,8 +411,8 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
       <div class="pay-note">Payment goes to <b>${u.upi_name}</b></div>
       <div class="upi-step"><span class="n">1</span><div><b>Pay with your UPI app</b>
         ${upiApps(u)}
-        <details class="upi-qr"${isMobile()&&u.merchant?"":" open"}><summary>Other ways: QR code or UPI ID</summary>${u.qr_svg}
-          <div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ₹${u.amount} · note "order ${u.order_id}"</div>
+        <details class="upi-qr"${isMobile()?"":" open"}><summary>Other ways: QR code or UPI ID</summary>${u.qr_svg}
+          <div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ${u.merchant?`₹${u.amount} · note "order ${u.order_id}"`:`enter <b>₹${u.amount}</b> when you pay`}</div>
           <div class="upi-row"><button type="button" class="mini" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID</button>
           <a class="mini" href="/api/pay/upi-qr.png?order_id=${u.order_id}" download="purewash-pay-${u.order_id}.png">Save QR image</a></div>
           <div class="pay-note">Saved the QR? Open GPay / PhonePe → Scan → pick it from your gallery.</div></details></div></div>
@@ -425,15 +425,22 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
 
 function isMobile(){return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)}
 function upiApps(u){
-  if(!u.merchant)return `<div class="pay-note" style="text-align:left;margin-top:8px">Open <b>GPay, PhonePe or Paytm</b> → <b>Pay UPI ID</b> → paste our ID → pay <b>₹${u.amount}</b>.</div>
-    <button type="button" class="upi-app wide" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID: ${u.upi_id}</button>`;
-  const q=u.upi_link.split("?")[1];const android=/Android/i.test(navigator.userAgent),ios=/iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const android=/Android/i.test(navigator.userAgent),ios=/iPhone|iPad|iPod/i.test(navigator.userAgent);
   if(!android&&!ios)return '<div class="pay-note">On a computer? Scan the QR below with your phone.</div>';
-  const apps=[["Google Pay","com.google.android.apps.nbu.paisa.user","tez://upi/pay?"],["PhonePe","com.phonepe.app","phonepe://pay?"],
-              ["Paytm","net.one97.paytm","paytmmp://pay?"],["BHIM","in.org.npci.upiapp","bhim://upi/pay?"]];
-  const link=a=>android?`intent://pay?${q}#Intent;scheme=upi;package=${a[1]};end`:a[2]+q;
-  return `<div class="upi-apps">${apps.map(a=>`<a class="upi-app" href="${link(a)}">${a[0]}</a>`).join("")}</div>
-    <a class="upi-other" href="${u.upi_link}">Any other UPI app</a>`}
+  const q=u.upi_link.split("?")[1];
+  const apps=[["Google Pay","com.google.android.apps.nbu.paisa.user","tez","tez://upi/pay?"],["PhonePe","com.phonepe.app","phonepe","phonepe://pay?"],
+              ["Paytm","net.one97.paytm","paytmmp","paytmmp://pay?"],["BHIM","in.org.npci.upiapp","bhim","bhim://upi/pay?"]];
+  // merchant: full payment link with amount. Otherwise "payee": the app opens with our UPI ID already
+  // filled in (customer types the amount); "open": just opens the app (the ID is already copied to paste).
+  const mode=u.merchant?"full":(u.app_mode||"payee");
+  const link=a=>mode==="open"?(android?`intent://#Intent;scheme=${a[2]};package=${a[1]};end`:`${a[2]}://`)
+                             :(android?`intent://pay?${q}#Intent;scheme=upi;package=${a[1]};end`:a[3]+q);
+  const tip=mode==="full"?"":`<div class="pay-note" style="text-align:left;margin-top:8px">Tap your app. We copy our UPI ID for you${mode==="payee"?" and fill it in":""}. Then pay <b>₹${u.amount}</b>${mode==="open"?" (choose <b>Pay UPI ID</b> and paste)":""}.</div>`;
+  return `${tip}<div class="upi-apps">${apps.map(a=>`<a class="upi-app" href="${link(a)}" onclick="return goApp(this,'${u.upi_id}')">${a[0]}</a>`).join("")}</div>
+    ${mode==="full"?`<a class="upi-other" href="${u.upi_link}">Any other UPI app</a>`:`<button type="button" class="mini" style="display:block;margin:10px auto 0" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID: ${u.upi_id}</button>`}`}
+function goApp(a,id){const go=()=>{location.href=a.href};
+  if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(id).then(()=>{a.textContent="Copied ✓ Opening…";setTimeout(go,250)},go)}else go();
+  return false}
 async function copyUpi(id,b){try{await navigator.clipboard.writeText(id);b.textContent="Copied ✓"}catch(e){prompt("Copy this UPI ID:",id)}}
 let payPoll=null;
 function waitPaid(once){clearInterval(payPoll);let n=0;const check=async()=>{n++;try{const s=await (await fetch(`/api/pay/status?order_id=${state.order.order_id}`)).json();if(s.paid){clearInterval(payPoll);paidNow()}}catch(x){}if(once||n>200)clearInterval(payPoll)};check();if(!once)payPoll=setInterval(check,3000)}
