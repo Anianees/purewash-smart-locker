@@ -222,7 +222,7 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
 .upi-step{display:flex;gap:12px;margin-top:16px;text-align:left}.upi-step .n{flex:none;width:28px;height:28px;border-radius:50%;background:rgba(34,211,180,.18);color:#22d3b4;display:grid;place-items:center;font-weight:800}.upi-step>div{flex:1}
 .upi-qr{margin-top:10px;font-size:13px;opacity:.9}.upi-qr summary{cursor:pointer;color:#7ef2dc}.upi-qr svg{display:block;width:200px;height:auto;margin:10px auto;border-radius:10px}.upi-wait{opacity:.7;text-align:center;margin-top:10px}
 .upi-apps{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.upi-app{display:block;text-align:center;padding:13px 6px;border-radius:12px;background:#22d3b4;color:#04202a;font-weight:800;text-decoration:none;font-size:.95rem}
-.upi-other{display:block;text-align:center;margin-top:8px;color:#7ef2dc;font-size:.85rem}.upi-row{display:flex;gap:8px;justify-content:center;margin:8px 0}
+.upi-app.wide{width:100%;margin-top:10px;border:0;font:inherit;font-weight:800;cursor:pointer;word-break:break-all}.upi-other{display:block;text-align:center;margin-top:8px;color:#7ef2dc;font-size:.85rem}.upi-row{display:flex;gap:8px;justify-content:center;margin:8px 0}
 .mini{padding:8px 12px;border-radius:10px;border:1px solid rgba(126,242,220,.4);background:transparent;color:#7ef2dc;font:inherit;font-size:.82rem;text-decoration:none;cursor:pointer}
 </style>
 </head>
@@ -408,9 +408,10 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
   box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div><div class="upi-wait">Loading payment…</div>`;
   try{const u=await (await fetch(`/api/pay/upi?order_id=${d.order_id}`)).json();if(!u.ok)throw 0;
     box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div>
+      <div class="pay-note">Payment goes to <b>${u.upi_name}</b></div>
       <div class="upi-step"><span class="n">1</span><div><b>Pay with your UPI app</b>
         ${upiApps(u)}
-        <details class="upi-qr"${isMobile()?"":" open"}><summary>Other ways: QR code or UPI ID</summary>${u.qr_svg}
+        <details class="upi-qr"${isMobile()&&u.merchant?"":" open"}><summary>Other ways: QR code or UPI ID</summary>${u.qr_svg}
           <div class="pay-note">UPI ID: <b>${u.upi_id}</b> · ₹${u.amount} · note "order ${u.order_id}"</div>
           <div class="upi-row"><button type="button" class="mini" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID</button>
           <a class="mini" href="/api/pay/upi-qr.png?order_id=${u.order_id}" download="purewash-pay-${u.order_id}.png">Save QR image</a></div>
@@ -423,7 +424,10 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
   catch(x){box.innerHTML+=`<div class="msg err">Couldn't load the payment details. Please try again or message our team.</div>`}}
 
 function isMobile(){return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)}
-function upiApps(u){const q=u.upi_link.split("?")[1];const android=/Android/i.test(navigator.userAgent),ios=/iPhone|iPad|iPod/i.test(navigator.userAgent);
+function upiApps(u){
+  if(!u.merchant)return `<div class="pay-note" style="text-align:left;margin-top:8px">Open <b>GPay, PhonePe or Paytm</b> → <b>Pay UPI ID</b> → paste our ID → pay <b>₹${u.amount}</b>.</div>
+    <button type="button" class="upi-app wide" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID: ${u.upi_id}</button>`;
+  const q=u.upi_link.split("?")[1];const android=/Android/i.test(navigator.userAgent),ios=/iPhone|iPad|iPod/i.test(navigator.userAgent);
   if(!android&&!ios)return '<div class="pay-note">On a computer? Scan the QR below with your phone.</div>';
   const apps=[["Google Pay","com.google.android.apps.nbu.paisa.user","tez://upi/pay?"],["PhonePe","com.phonepe.app","phonepe://pay?"],
               ["Paytm","net.one97.paytm","paytmmp://pay?"],["BHIM","in.org.npci.upiapp","bhim://upi/pay?"]];
