@@ -438,7 +438,7 @@ function upiApps(u){
   const tip=mode==="full"?"":`<div class="pay-note" style="text-align:left;margin-top:8px">Tap your app. We copy our UPI ID for you${mode==="payee"?" and fill it in":""}. Then pay <b>₹${u.amount}</b>${mode==="open"?" (choose <b>Pay UPI ID</b> and paste)":""}.</div>`;
   return `${tip}<div class="upi-apps">${apps.map(a=>`<a class="upi-app" href="${link(a)}" onclick="return goApp(this,'${u.upi_id}')">${a[0]}</a>`).join("")}</div>
     ${mode==="full"?`<a class="upi-other" href="${u.upi_link}">Any other UPI app</a>`:`<button type="button" class="mini" style="display:block;margin:10px auto 0" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID: ${u.upi_id}</button>`}`}
-function goApp(a,id){const go=()=>{location.href=a.href};
+function goApp(a,id){const label=a.textContent;const go=()=>{location.href=a.href;setTimeout(()=>{a.textContent=label},2500)};
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(id).then(()=>{a.textContent="Copied ✓ Opening…";setTimeout(go,250)},go)}else go();
   return false}
 async function copyUpi(id,b){try{await navigator.clipboard.writeText(id);b.textContent="Copied ✓"}catch(e){prompt("Copy this UPI ID:",id)}}
