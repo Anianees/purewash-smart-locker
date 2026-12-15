@@ -81,6 +81,10 @@ RAZORPAY_WEBHOOK_SECRET = os.environ.get("RAZORPAY_WEBHOOK_SECRET", "").strip()
 # staff check the bank app and tap Approve. Used when UPI_ID is set and Razorpay keys are not.
 UPI_ID                  = os.environ.get("UPI_ID", "").strip()
 UPI_NAME                = os.environ.get("UPI_NAME", "Purewash Laundry").strip()
+# Set UPI_MERCHANT=1 only for a business/merchant UPI ID (PhonePe Business, Paytm for Business,
+# GPay for Business, bank merchant QR). GPay/PhonePe refuse "tap to pay" links to personal UPI IDs,
+# so for a personal ID the page offers Copy UPI ID + Save QR instead.
+UPI_MERCHANT            = os.environ.get("UPI_MERCHANT", "0").strip() == "1"
 AUTO_APPROVE_TRUSTED    = int(os.environ.get("AUTO_APPROVE_TRUSTED", "0") or 0)  # 0 = always ask staff
 PAY_MODE                = "razorpay" if (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) else ("upi" if UPI_ID else "")
 PAYMENTS_ON             = bool(PAY_MODE) and os.environ.get("PAY_BEFORE_PICKUP", "1") != "0"
@@ -1243,10 +1247,12 @@ def pay_upi():
     import segno, io
     link = upi_link(order)
     buf = io.BytesIO()
-    segno.make(link, error="m").save(buf, kind="svg", scale=6, border=2, dark="#04405a", light="#ffffff")
+    segno.make(link, error="m").save(buf, kind="svg", scale=6, border=2, dark="#04405a", light="#ffffff",
+                                         omitsize=True, xmldecl=False)
     text = (f"Hi Purewash, I've paid ₹{order['amount']} for order #{order['id']}. "
             f"Sending the payment screenshot now.")
     return jsonify(ok=True, upi_link=link, upi_id=UPI_ID, amount=order["amount"], order_id=order["id"],
+                   merchant=UPI_MERCHANT, upi_name=UPI_NAME,
                    qr_svg=buf.getvalue().decode(),
                    share_link=f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}")
 
