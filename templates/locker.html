@@ -224,6 +224,8 @@ footer{margin-top:34px;text-align:center;color:var(--mist);font-size:.82rem}
 .upi-apps{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}.upi-app{display:block;text-align:center;padding:13px 6px;border-radius:12px;background:#22d3b4;color:#04202a;font-weight:800;text-decoration:none;font-size:.95rem}
 .upi-app.wide{width:100%;margin-top:10px;border:0;font:inherit;font-weight:800;cursor:pointer;word-break:break-all}.upi-other{display:block;text-align:center;margin-top:8px;color:#7ef2dc;font-size:.85rem}.upi-row{display:flex;gap:8px;justify-content:center;margin:8px 0}
 .mini{padding:8px 12px;border-radius:10px;border:1px solid rgba(126,242,220,.4);background:transparent;color:#7ef2dc;font:inherit;font-size:.82rem;text-decoration:none;cursor:pointer}
+.upi-step.pulse{animation:pw-pulse 1.2s ease 2}@keyframes pw-pulse{50%{background:rgba(34,211,180,.14);border-radius:14px}}
+@media (prefers-reduced-motion:reduce){.upi-step.pulse{animation:none}}
 </style>
 </head>
 <body><svg aria-hidden="true" height="0" style="position:absolute" width="0"><defs>
@@ -404,6 +406,12 @@ async function payNow(){const b=document.getElementById("payBtn"),e=document.get
     rzp.open()}
   catch(x){b.disabled=false;b.textContent=`Pay ₹${state.order.amount} & unlock`;e.innerHTML=`<div class="msg err">${x.message||"Payment couldn't start. Please try again."}</div>`}}
 
+
+async function iPaid(){const b=document.getElementById("paidBtn"),e=document.getElementById("payErr");e.innerHTML="";b.disabled=true;b.textContent="Checking…";
+  try{const r=await (await fetch("/api/pay/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({order_id:state.order.order_id})})).json();
+    if(r.paid){state.order.paid=true;state.order.pay_due=false;showBill(state.order);openSelected();return}
+    b.textContent="Waiting for confirmation…";document.getElementById("upiStatus").innerHTML='<div class="msg ok">⏳ Thanks! We\'re confirming your payment. This page opens your locker as soon as it\'s done.</div>';waitPaid()}
+  catch(x){b.disabled=false;b.textContent="I've paid, open my locker";e.innerHTML='<div class="msg err">Something went wrong. Please try again.</div>'}}
 async function showUpi(d,what){const box=document.getElementById("amountBox");
   box.innerHTML=`<div class="amount">Amount to pay: <b>₹${d.amount}</b><br>${what}</div><div class="upi-wait">Loading payment…</div>`;
   try{const u=await (await fetch(`/api/pay/upi?order_id=${d.order_id}`)).json();if(!u.ok)throw 0;
@@ -416,9 +424,13 @@ async function showUpi(d,what){const box=document.getElementById("amountBox");
           <div class="upi-row"><button type="button" class="mini" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID</button>
           <a class="mini" href="/api/pay/upi-qr.png?order_id=${u.order_id}" download="purewash-pay-${u.order_id}.png">Save QR image</a></div>
           <div class="pay-note">Saved the QR? Open GPay / PhonePe → Scan → pick it from your gallery.</div></details></div></div>
-      <div class="upi-step"><span class="n">2</span><div><b>Send us the payment screenshot</b>
-        <a class="pay-btn wa" href="${u.share_link}" target="_blank" rel="noopener" onclick="waitPaid()">Share screenshot on WhatsApp</a>
-        <div class="pay-note">We check it and this page unlocks automatically, usually within a few minutes.</div></div></div>
+      <div class="upi-step" id="paidStep"><span class="n">2</span><div><b>Paid? Open your locker</b>
+        ${u.confirm==="button"
+          ?`<button type="button" class="pay-btn" id="paidBtn" onclick="iPaid()">I've paid ₹${u.amount}, open my locker</button>
+            <div class="pay-note">Only tap after the payment is successful. We match every payment with our bank.</div>
+            <a class="upi-other" href="${u.share_link}" target="_blank" rel="noopener" onclick="waitPaid()">Problem with payment? Send us the screenshot</a>`
+          :`<a class="pay-btn wa" href="${u.share_link}" target="_blank" rel="noopener" onclick="waitPaid()">Share screenshot on WhatsApp</a>
+            <div class="pay-note">We check it and this page unlocks automatically, usually within a few minutes.</div>`}</div></div>
       <div id="upiStatus">${d.claimed?'<div class="msg ok">⏳ Got your payment details. We\'re confirming it now…</div>':""}</div><div id="payErr"></div>`;
     if(d.claimed)waitPaid()}
   catch(x){box.innerHTML+=`<div class="msg err">Couldn't load the payment details. Please try again or message our team.</div>`}}
@@ -438,15 +450,16 @@ function upiApps(u){
   const tip=mode==="full"?"":`<div class="pay-note" style="text-align:left;margin-top:8px">Tap your app. We copy our UPI ID for you${mode==="payee"?" and fill it in":""}. Then pay <b>₹${u.amount}</b>${mode==="open"?" (choose <b>Pay UPI ID</b> and paste)":""}.</div>`;
   return `${tip}<div class="upi-apps">${apps.map(a=>`<a class="upi-app" href="${link(a)}" onclick="return goApp(this,'${u.upi_id}')">${a[0]}</a>`).join("")}</div>
     ${mode==="full"?`<a class="upi-other" href="${u.upi_link}">Any other UPI app</a>`:`<button type="button" class="mini" style="display:block;margin:10px auto 0" onclick="copyUpi('${u.upi_id}',this)">Copy UPI ID: ${u.upi_id}</button>`}`}
-function goApp(a,id){const label=a.textContent;const go=()=>{location.href=a.href;setTimeout(()=>{a.textContent=label},2500)};
+function goApp(a,id){window._wentToPay=true;const label=a.textContent;const go=()=>{location.href=a.href;setTimeout(()=>{a.textContent=label},2500)};
   if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(id).then(()=>{a.textContent="Copied ✓ Opening…";setTimeout(go,250)},go)}else go();
   return false}
 async function copyUpi(id,b){try{await navigator.clipboard.writeText(id);b.textContent="Copied ✓"}catch(e){prompt("Copy this UPI ID:",id)}}
 let payPoll=null;
 function waitPaid(once){clearInterval(payPoll);let n=0;const check=async()=>{n++;try{const s=await (await fetch(`/api/pay/status?order_id=${state.order.order_id}`)).json();if(s.paid){clearInterval(payPoll);paidNow()}}catch(x){}if(once||n>200)clearInterval(payPoll)};check();if(!once)payPoll=setInterval(check,3000)}
-function paidNow(){clearInterval(payPoll);state.order.paid=true;state.order.pay_due=false;showBill(state.order);
+function paidNow(){clearInterval(payPoll);const wasDue=state.order.pay_due;state.order.paid=true;state.order.pay_due=false;showBill(state.order);
   document.getElementById("amountBox").insertAdjacentHTML("beforeend",'<div class="msg ok">Payment received. Tap <b>Open</b> below to collect your laundry.</div>')}
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&state.order&&state.order.pay_due)waitPaid(true)});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&state.order&&state.order.pay_due){waitPaid(true);
+  const st=document.getElementById("paidStep");if(window._wentToPay&&st){st.scrollIntoView({behavior:"smooth",block:"center"});st.classList.add("pulse");setTimeout(()=>st.classList.remove("pulse"),2400)}}});
 /* ---- Continue with WhatsApp ---- */
 let wa={token:null,timer:null,until:0};
 async function waPrepare(){const b=document.getElementById("waGo");b.removeAttribute("href");document.getElementById("waGoLabel").textContent="Getting ready…";
