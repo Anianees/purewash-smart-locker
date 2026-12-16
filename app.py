@@ -89,7 +89,16 @@ UPI_MERCHANT            = os.environ.get("UPI_MERCHANT", "0").strip() == "1"
 #   "payee" - open the app with our UPI ID already filled in, customer types the amount
 #   "open"  - just open the app; customer picks "Pay UPI ID" and pastes
 UPI_APP_MODE            = os.environ.get("UPI_APP_MODE", "payee").strip().lower()
+# How the customer confirms a UPI payment: "button" (one tap "I've paid", approved under the
+# AUTO_APPROVE rules, staff match it with the bank later) or "screenshot" (share it on WhatsApp)
+PAY_CONFIRM             = os.environ.get("PAY_CONFIRM", "button").strip().lower()
 AUTO_APPROVE_TRUSTED    = int(os.environ.get("AUTO_APPROVE_TRUSTED", "0") or 0)  # 0 = always ask staff
+# 24/7 pickup without waiting for staff: approve a payment screenshot automatically, staff check
+# the bank later (the order shows "verify"). AUTO_APPROVE = off | night | always.
+# night = only during AUTO_APPROVE_HOURS (India time, e.g. "21-8" = 9 pm to 8 am).
+AUTO_APPROVE            = os.environ.get("AUTO_APPROVE", "off").strip().lower()
+AUTO_APPROVE_HOURS      = os.environ.get("AUTO_APPROVE_HOURS", "21-8").strip()
+AUTO_APPROVE_MAX        = int(os.environ.get("AUTO_APPROVE_MAX", "500") or 500)   # rupees; bigger bills wait for staff
 PAY_MODE                = "razorpay" if (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) else ("upi" if UPI_ID else "")
 PAYMENTS_ON             = bool(PAY_MODE) and os.environ.get("PAY_BEFORE_PICKUP", "1") != "0"
 
@@ -181,7 +190,7 @@ def init_db():
                      ("staff_count", "INTEGER"), ("weight_kg", "REAL"), ("amount", "INTEGER"),
                      ("price_note", "TEXT"), ("paid_at", "INTEGER"), ("paid_amount", "INTEGER"),
                      ("payment_ref", "TEXT"), ("pay_order_id", "TEXT"),
-                     ("pay_claimed_at", "INTEGER"), ("pay_proof", "TEXT")):
+                     ("pay_claimed_at", "INTEGER"), ("pay_proof", "TEXT"), ("pay_check", "TEXT")):
         try:
             if USE_PG:
                 con.execute(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {typ}")
@@ -1261,7 +1270,7 @@ def pay_upi():
     text = (f"Hi Purewash, I've paid ₹{order['amount']} for order #{order['id']}. "
             f"Sending the payment screenshot now.")
     return jsonify(ok=True, upi_link=link, upi_id=UPI_ID, amount=order["amount"], order_id=order["id"],
-                   merchant=UPI_MERCHANT, upi_name=UPI_NAME, app_mode=UPI_APP_MODE,
+                   merchant=UPI_MERCHANT, upi_name=UPI_NAME, app_mode=UPI_APP_MODE, confirm=PAY_CONFIRM,
                    qr_svg=buf.getvalue().decode(),
                    share_link=f"https://wa.me/{WA_API_NUMBER}?text={urllib.parse.quote(text)}")
 
@@ -1278,6 +1287,60 @@ def pay_upi_qr_png():
     segno.make(upi_link(order), error="m").save(buf, kind="png", scale=12, border=4, dark="#04405a", light="#ffffff")
     return buf.getvalue(), 200, {"Content-Type": "image/png",
                                  "Content-Disposition": f'attachment; filename="purewash-pay-{order["id"]}.png"'}
+
+@app.route("/api/pay/claim", methods=["POST"])
+def pay_claim():
+    """Customer tapped "I've paid" on the pickup page."""
+    phone = _verified_phone()
+    db = get_db()
+    order = db.execute("""SELECT * FROM orders WHERE id=? AND customer_phone=? AND status='RETURNED'""",
+                       ((request.get_json(silent=True) or {}).get("order_id"), phone or "-")).fetchone()
+    if PAY_MODE != "upi" or not order:
+        return jsonify(ok=False, error="Order not found."), 404
+    if order["paid_at"]:
+        return jsonify(ok=True, paid=True)
+    db.execute("UPDATE orders SET pay_claimed_at=COALESCE(pay_claimed_at, ?) WHERE id=?", (int(time.time()), order["id"]))
+    db.commit()
+    review = f"{PUBLIC_URL}/staff/pay/{order['id']}"
+    why = _auto_approve_reason(order)
+    if why:
+        db.execute("UPDATE orders SET pay_check='PENDING' WHERE id=?", (order["id"],))
+        db.commit()
+        mark_paid(order["id"], 0, "customer-confirmed", how=f"UPI, customer tapped I've paid ({why})")
+        return jsonify(ok=True, paid=True)
+    notify_staff(f"💳 CHECK PAYMENT · Order #{order['id']} · ₹{order['amount']}\n"
+                 f"{order['customer_name']} (+91 {order['customer_phone']}) tapped \"I've paid\" and is waiting at the locker.\n"
+                 f"Check the bank app, then approve here: {review}",
+                 "staff_alert", [order["id"], f"says paid Rs {order['amount']} and is waiting at the locker. Check bank, then approve: {review}"])
+    return jsonify(ok=True, paid=False)
+
+def _ist_hour():
+    return time.gmtime(time.time() + 5.5 * 3600).tm_hour
+
+def _auto_approve_reason(order):
+    """Why this screenshot can be approved without staff, or None if staff must check first."""
+    phone = order["customer_phone"]
+    db = get_db()
+    if db.execute("SELECT 1 FROM orders WHERE customer_phone=? AND pay_check='UNPAID' LIMIT 1", (phone,)).fetchone():
+        return None                                   # never paid a previous one: always check
+    if int(order["amount"] or 0) > AUTO_APPROVE_MAX:
+        return None
+    if AUTO_APPROVE_TRUSTED:
+        n = db.execute("SELECT COUNT(*) AS n FROM orders WHERE customer_phone=? AND paid_at IS NOT NULL",
+                       (phone,)).fetchone()["n"]
+        if n >= AUTO_APPROVE_TRUSTED:
+            return "regular customer"
+    if AUTO_APPROVE == "always":
+        return "24/7 auto-approve"
+    if AUTO_APPROVE == "night":
+        try:
+            start, end = (int(x) for x in AUTO_APPROVE_HOURS.split("-"))
+        except ValueError:
+            start, end = 21, 8
+        h = _ist_hour()
+        if (start <= h or h < end) if start > end else (start <= h < end):
+            return "night hours"
+    return None
 
 def _claim_payment(wa_id, wa_name, text):
     """A customer with an unpaid ready order sent a screenshot / 'paid' message. True = handled."""
@@ -1298,12 +1361,17 @@ def _claim_payment(wa_id, wa_name, text):
     db.execute("UPDATE orders SET pay_claimed_at=COALESCE(pay_claimed_at, ?), pay_proof=COALESCE(?, pay_proof) WHERE id=?",
                (int(time.time()), media_id, order["id"]))
     db.commit()
-    # Regular customers can be approved automatically (optional; staff still double-check later)
-    if media_id and AUTO_APPROVE_TRUSTED:
-        n = db.execute("SELECT COUNT(*) AS n FROM orders WHERE customer_phone=? AND paid_at IS NOT NULL",
-                       (order["customer_phone"],)).fetchone()["n"]
-        if n >= AUTO_APPROVE_TRUSTED:
-            mark_paid(order["id"], 0, f"auto:{media_id[:12]}", how="UPI (auto-approved, please check bank)")
+    # Automatic approval so customers can collect 24/7. Staff confirm against the bank later.
+    if media_id:
+        why = _auto_approve_reason(order)
+        if why:
+            db.execute("UPDATE orders SET pay_check='PENDING' WHERE id=?", (order["id"],))
+            db.commit()
+            mark_paid(order["id"], 0, f"auto:{media_id[:16]}", how=f"UPI, auto-approved ({why})")
+            review = f"{PUBLIC_URL}/staff/pay/{order['id']}"
+            notify_staff(f"🔎 VERIFY LATER · Order #{order['id']} · ₹{order['amount']} was auto-approved ({why}).\n"
+                         f"Check the bank app for this payment, then confirm here: {review}",
+                         "staff_alert", [order["id"], f"Rs {order['amount']} auto-approved ({why}). Check bank, then confirm: {review}"])
             return True
     if media_id or first_claim:
         review = f"{PUBLIC_URL}/staff/pay/{order['id']}"
@@ -1345,6 +1413,52 @@ def staff_pay_page(order_id):
         return "Order not found", 404
     return render_template_string(STAFF_PAY_HTML, o=o)
 
+@app.route("/staff/verify")
+@staff_required
+def staff_verify_list():
+    """Daily check: every auto-approved payment still to be matched against the bank."""
+    rows = get_db().execute("""SELECT id, customer_name, customer_phone, amount, paid_at, pay_check FROM orders
+                               WHERE pay_check IN ('PENDING','UNPAID') ORDER BY pay_check, paid_at""").fetchall()
+    return render_template_string(STAFF_VERIFY_HTML, rows=rows,
+                                  when=lambda t: time.strftime("%d %b, %I:%M %p", time.gmtime((t or 0) + 5.5 * 3600)))
+
+STAFF_VERIFY_HTML = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Payments to check</title><style>
+body{font-family:system-ui,sans-serif;background:#04405a;color:#fff;margin:0;padding:18px}
+.card{background:#fff;color:#0f1729;border-radius:16px;padding:18px;max-width:520px;margin:auto}
+h1{font-size:20px;margin:0 0 6px}.muted{color:#5b6475;font-size:14px}
+a.row{display:flex;justify-content:space-between;gap:10px;padding:12px;border:1px solid #e5e7eb;border-radius:12px;margin-top:10px;color:inherit;text-decoration:none}
+.amt{font-weight:800;color:#0a8a7e}.bad{border-color:#f5b5ae;background:#fdf1ef}.bad .amt{color:#b42318}
+</style></head><body><div class=card>
+<h1>Payments to check</h1>
+<div class=muted>Auto-approved payments. Match each one in your bank / business app, then tap it to confirm.</div>
+{% for r in rows %}<a class="row {{'bad' if r.pay_check=='UNPAID'}}" href="/staff/pay/{{r.id}}">
+<span><b>#{{r.id}}</b> {{r.customer_name}}<br><span class=muted>+91 {{r.customer_phone}} · {{when(r.paid_at)}}{% if r.pay_check=='UNPAID' %} · NOT RECEIVED, follow up{% endif %}</span></span>
+<span class=amt>₹{{r.amount}}</span></a>
+{% else %}<p class=muted style="margin-top:14px">✅ Nothing to check. All payments are confirmed.</p>{% endfor %}
+<p class=muted style="margin-top:16px"><a href="/staff">Back to all orders</a></p></div></body></html>"""
+
+@app.route("/staff/api/verify-pay", methods=["POST"])
+@staff_required
+def staff_verify_pay():
+    """After an auto-approval: staff found the money (OK) or not (UNPAID)."""
+    data = request.get_json(force=True)
+    result = "OK" if data.get("found") else "UNPAID"
+    db = get_db()
+    o = db.execute("SELECT * FROM orders WHERE id=?", (data.get("order_id"),)).fetchone()
+    if not o:
+        return jsonify(ok=False)
+    db.execute("UPDATE orders SET pay_check=? WHERE id=?", (result, o["id"]))
+    db.commit()
+    if result == "UNPAID":
+        wa_id = "91" + o["customer_phone"]
+        msg = (f"Hi {o['customer_name'].split()[0]}, we couldn't find your payment of ₹{o['amount']} for order "
+               f"#{o['id']}. Please pay to UPI ID {UPI_ID} and send the screenshot here, or message our team: "
+               f"https://wa.me/{WA_SUPPORT_NUMBER}")
+        if not (window_open(wa_id) and send_text(wa_id, msg)):
+            notify_staff(f"Please call {o['customer_name']} (+91 {o['customer_phone']}) about unpaid order #{o['id']} (₹{o['amount']}).")
+    return jsonify(ok=True)
+
 @app.route("/staff/api/reject-pay", methods=["POST"])
 @staff_required
 def staff_reject_pay():
@@ -1372,14 +1486,21 @@ button{width:100%;padding:15px;border:0;border-radius:12px;font-size:16px;font-w
 </style></head><body><div class=card>
 <h1>Order #{{o.id}} · {{o.customer_name}}</h1><div class=muted>+91 {{o.customer_phone}} · Compartment {{o.return_compartment or '-'}}</div>
 <div class=amt>₹{{o.amount}}</div>
-{% if o.paid_at %}<div class=done>✅ Already marked paid ({{o.payment_ref}})</div>
+{% if o.paid_at and o.pay_check == 'PENDING' %}
+<div class=muted><b>Auto-approved</b>, the customer has collected. Check your bank / business app for ₹{{o.amount}}{% if o.customer_name %} from {{o.customer_name}}{% endif %}.</div>
+{% if o.pay_proof %}<img src="/staff/media/{{o.id}}" alt="Payment screenshot">{% endif %}
+<button class=ok onclick="act('/staff/api/verify-pay',{order_id:{{o.id}},found:true},'The money is in the bank?')">✅ Money is there</button>
+<button class=no onclick="act('/staff/api/verify-pay',{order_id:{{o.id}},found:false},'Mark as NOT paid? The customer gets a reminder and is never auto-approved again until settled.')">❌ Not received</button>
+{% elif o.paid_at and o.pay_check == 'UNPAID' %}<div class=done style="background:#fde8e6;color:#b42318">❌ Marked NOT received. Follow up with the customer. Their next screenshots need staff approval.</div>
+<button class=ok onclick="act('/staff/api/verify-pay',{order_id:{{o.id}},found:true},'The customer has now paid ₹{{o.amount}}?')">✅ They've paid now</button>
+{% elif o.paid_at %}<div class=done>✅ Paid ({{o.payment_ref}})</div>
 {% else %}
 <div class=muted>1. Open your bank / PhonePe Business app and find ₹{{o.amount}}{% if o.customer_name %} from {{o.customer_name}}{% endif %}.<br>2. Only approve if the money is really there.</div>
 {% if o.pay_proof %}<img src="/staff/media/{{o.id}}" alt="Payment screenshot">{% else %}<p class=muted>No screenshot sent yet.</p>{% endif %}
 <button class=ok onclick="act('/staff/api/mark-paid',{order_id:{{o.id}},how:'UPI'},'Approve payment of ₹{{o.amount}}? The customer can then open the locker.')">✅ Money received, approve</button>
 <button class=no onclick="act('/staff/api/reject-pay',{order_id:{{o.id}}},'Tell the customer we could not find the payment?')">Not received</button>
 {% endif %}
-<p class=muted style="margin-top:16px"><a href="/staff">Back to all orders</a></p></div>
+<p class=muted style="margin-top:16px"><a href="/staff/verify">All payments to check</a> · <a href="/staff">All orders</a></p></div>
 <script>async function act(u,b,q){if(!confirm(q))return;const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();alert(d.ok?'Done.':'Could not update (maybe already done).');location.reload()}</script>
 </body></html>"""
 
