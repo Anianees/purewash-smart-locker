@@ -190,7 +190,8 @@ def init_db():
                      ("staff_count", "INTEGER"), ("weight_kg", "REAL"), ("amount", "INTEGER"),
                      ("price_note", "TEXT"), ("paid_at", "INTEGER"), ("paid_amount", "INTEGER"),
                      ("payment_ref", "TEXT"), ("pay_order_id", "TEXT"),
-                     ("pay_claimed_at", "INTEGER"), ("pay_proof", "TEXT"), ("pay_check", "TEXT")):
+                     ("pay_claimed_at", "INTEGER"), ("pay_proof", "TEXT"), ("pay_check", "TEXT"),
+                     ("pay_started_at", "INTEGER"), ("received_sent", "INTEGER"), ("ready_sent", "INTEGER")):
         try:
             if USE_PG:
                 con.execute(f"ALTER TABLE orders ADD COLUMN IF NOT EXISTS {col} {typ}")
@@ -854,34 +855,45 @@ def check_unlock():
     with _unlock_lock:
         row = _unlock_flags.pop(locker_id, None)
     if row and (int(time.time()) - row["set_at"]) <= UNLOCK_FLAG_TTL:
+        # The locker is online and opening the door now: message the customer straight away
+        # (before, this waited for the locker's separate "door latched" report, which could take a minute)
+        _in_background(_door_notifications, locker_id, row["compartment"])
         return jsonify(unlock=True, compartment=row["compartment"], order_id=row["order_id"])
     return jsonify(unlock=False)
 
-@app.route("/api/door-latched", methods=["POST"])
-def door_latched():
-    data = request.get_json(force=True)
-    locker_id = (data.get("device") or "").strip()
-    compartment = data.get("compartment")
+def _in_background(fn, *args):
+    """Run fn after replying, so the locker and the customer never wait for WhatsApp."""
+    def run():
+        with app.app_context():
+            try:
+                fn(*args)
+            except Exception as e:
+                print("Background task failed:", e)
+    threading.Thread(target=run, daemon=True).start()
+
+def _claim_flag(order_id, column):
+    """Mark a one-time message as sent; True only for the first caller (no duplicates)."""
     db = get_db()
+    cur = db.execute(f"UPDATE orders SET {column}=? WHERE id=? AND {column} IS NULL", (int(time.time()), order_id))
+    db.commit()
+    return cur.rowcount == 1
 
-    # Which order is this? the one whose current step involves this compartment
-    order = db.execute("""SELECT * FROM orders WHERE locker_id=? AND
-                          (status='DROPPED' AND drop_compartment=?)
-                          ORDER BY id DESC LIMIT 1""",
-                       (locker_id, int(compartment) if compartment is not None else -1)).fetchone()
-
-    if compartment is None:
-        return jsonify(ok=True, note="no compartment")
-
-    comp = int(compartment)
-
-    # A DROP-OFF just closed -> mark compartment occupied (dirty), alert staff, WhatsApp customer
+def _door_notifications(locker_id, comp):
+    """A drop-off or return door just opened: mark the compartment and send the WhatsApp messages once."""
+    db = get_db()
+    comp = int(comp)
     dropped = db.execute("""SELECT * FROM orders WHERE locker_id=? AND status='DROPPED' AND drop_compartment=?
                            ORDER BY id DESC LIMIT 1""", (locker_id, comp)).fetchone()
     if dropped:
         db.execute("UPDATE compartments SET occupied=1, order_id=?, kind='DIRTY' WHERE locker_id=? AND compartment=?",
                    (dropped["id"], locker_id, comp))
         db.commit()
+        if not _claim_flag(dropped["id"], "received_sent"):
+            return
+        # customer first, staff second
+        notify_customer(dropped["customer_phone"], "laundry_received",
+                        [dropped["customer_name"], comp],
+                        f"laundry received in compartment {comp} (order #{dropped['id']})")
         svc = PRICES.get(dropped["service"] or "", {}).get("label", "—")
         extra = f"\n{svc} · customer says {dropped['item_count'] or '?'} items"
         if dropped["special_items"]:
@@ -891,24 +903,28 @@ def door_latched():
                      f"Order #{dropped['id']} — please collect for washing.",
                      "staff_new_dropoff",
                      [comp, dropped["customer_name"], dropped["customer_phone"], extra.strip(), dropped["id"]])
-        notify_customer(dropped["customer_phone"], "laundry_received",
-                        [dropped["customer_name"], comp],
-                        f"laundry received in compartment {comp} (order #{dropped['id']})")
-        return jsonify(ok=True)
-
-    # A RETURN just closed -> mark compartment occupied (clean), WhatsApp customer it's ready
+        return
     returning = db.execute("""SELECT * FROM orders WHERE locker_id=? AND status='RETURNED' AND return_compartment=?
                              ORDER BY id DESC LIMIT 1""", (locker_id, comp)).fetchone()
     if returning:
         db.execute("UPDATE compartments SET occupied=1, order_id=?, kind='CLEAN' WHERE locker_id=? AND compartment=?",
                    (returning["id"], locker_id, comp))
         db.commit()
-        notify_customer(returning["customer_phone"], "laundry_ready",
-                        [returning["customer_name"], returning["id"]],
-                        f"order #{returning['id']} is ready for pickup in compartment {comp}")
-        return jsonify(ok=True)
+        if _claim_flag(returning["id"], "ready_sent"):
+            notify_customer(returning["customer_phone"], "laundry_ready",
+                            [returning["customer_name"], returning["id"]],
+                            f"order #{returning['id']} is ready for pickup in compartment {comp}")
 
-    return jsonify(ok=True, note="no matching open step")
+@app.route("/api/door-latched", methods=["POST"])
+def door_latched():
+    """The locker reports it fired a lock. Messages usually went out already when it picked up the
+    command (check-unlock); this is the backup and never sends twice."""
+    data = request.get_json(force=True)
+    locker_id = (data.get("device") or "").strip()
+    if data.get("compartment") is None:
+        return jsonify(ok=True, note="no compartment")
+    _in_background(_door_notifications, locker_id, int(data.get("compartment")))
+    return jsonify(ok=True)
 
 # =====================================================================
 # STAFF PORTAL
@@ -1288,6 +1304,18 @@ def pay_upi_qr_png():
     return buf.getvalue(), 200, {"Content-Type": "image/png",
                                  "Content-Disposition": f'attachment; filename="purewash-pay-{order["id"]}.png"'}
 
+MIN_PAY_SECONDS = 8      # "I've paid" only counts if they left for their UPI app at least this long
+
+@app.route("/api/pay/started", methods=["POST"])
+def pay_started():
+    """The customer tapped a UPI app / copied the ID / saved the QR (sent just before they leave)."""
+    data = request.get_json(silent=True, force=True) or {}
+    db = get_db()
+    db.execute("UPDATE orders SET pay_started_at=? WHERE id=? AND customer_phone=? AND paid_at IS NULL",
+               (int(time.time()), data.get("order_id"), _verified_phone() or "-"))
+    db.commit()
+    return "", 204
+
 @app.route("/api/pay/claim", methods=["POST"])
 def pay_claim():
     """Customer tapped "I've paid" on the pickup page."""
@@ -1299,6 +1327,10 @@ def pay_claim():
         return jsonify(ok=False, error="Order not found."), 404
     if order["paid_at"]:
         return jsonify(ok=True, paid=True)
+    started = order["pay_started_at"]
+    if not started or time.time() - started < MIN_PAY_SECONDS:
+        return jsonify(ok=False, need_pay=True,
+                       error="Please pay first: tap Google Pay, PhonePe, Paytm or BHIM above, pay, then come back.")
     db.execute("UPDATE orders SET pay_claimed_at=COALESCE(pay_claimed_at, ?) WHERE id=?", (int(time.time()), order["id"]))
     db.commit()
     review = f"{PUBLIC_URL}/staff/pay/{order['id']}"
